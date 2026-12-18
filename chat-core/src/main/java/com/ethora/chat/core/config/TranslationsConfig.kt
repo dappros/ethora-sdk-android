@@ -33,6 +33,11 @@ enum class TranslateMode(val value: String) {
  *   chooses it through the language selector.
  * @param showLanguageSelector Shows the globe language picker in the chat header. Default true.
  * @param showLanguageList Shows the language list inside that picker. Default true.
+ * @param showMachineTranslationNotice Shows "Machine translation, may contain errors" under a
+ *   translated message. Default true; only `false` hides it.
+ * @param languages Languages the translation server supports, as the host read them from
+ *   `GET /v1/apps/get-config` (`result.translateLanguages`). An empty list means no translation
+ *   server: the language lists are hidden. Null uses the built-in list.
  */
 data class TranslationsConfig(
     val enabled: Boolean,
@@ -41,5 +46,7 @@ data class TranslationsConfig(
     val forceType: Boolean? = null,
     val readerLocale: String? = null,
     val showLanguageSelector: Boolean? = null,
-    val showLanguageList: Boolean? = null
+    val showLanguageList: Boolean? = null,
+    val showMachineTranslationNotice: Boolean? = null,
+    val languages: List<String>? = null
 )

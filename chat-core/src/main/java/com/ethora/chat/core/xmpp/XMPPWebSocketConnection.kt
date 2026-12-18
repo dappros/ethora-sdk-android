@@ -2,6 +2,7 @@ package com.ethora.chat.core.xmpp
 
 import android.util.Log
 import com.ethora.chat.core.models.Message
+import com.ethora.chat.core.i18n.TranslationRequestResult
 import com.ethora.chat.core.models.MessageAttachments
 import com.ethora.chat.core.networking.DnsFallback
 import com.ethora.chat.core.models.User
@@ -640,6 +641,12 @@ class XMPPWebSocketConnection(
             val stanzaType = extractAttribute(xml, "type")
             val stanzaId = extractAttribute(xml, "id") ?: ""
 
+            // Async translation result (web translationUpdate.ts): consumed before the headline handlers.
+            if (stanzaType == "headline" && xml.contains("<translation-update")) {
+                handleTranslationUpdate(xml)
+                return
+            }
+
             // Server push pointer (urn:ethora:events:1). Web handleStanza claims
             // it before any other routing, so it goes no further when claimed.
             if (xml.contains("<ethora-event") &&
@@ -1119,6 +1126,8 @@ class XMPPWebSocketConnection(
                 mainMessage = replyFields.mainMessage,
                 translations = MessageTranslationXml.parseTranslations(xml)?.takeIf { it.isNotEmpty() },
                 langSource = MessageTranslationXml.parseSource(xml),
+                translationPending = MessageTranslationXml.parseTranslations(xml) == null &&
+                    MessageTranslationXml.hasPendingMark(xml),
                 unencrypted = unencrypted,
                 e2eeKeys = e2eeKeys,
                 clientEncrypted = clientEncrypted
@@ -1208,6 +1217,46 @@ class XMPPWebSocketConnection(
      * Parse and handle edit message stanza
      * Matches web: onEditMessage in stanzaHandlers.ts
      */
+    /** `<translation-update>` from the bare room JID for a room we know (web T1). */
+    private fun handleTranslationUpdate(xml: String) {
+        val from = extractAttribute(xml, "from").orEmpty()
+        if (from.isEmpty() || from.contains('/')) return
+        if (com.ethora.chat.core.store.RoomStore.getRoomByJid(from) == null) return
+        val update = MessageTranslationXml.parseTranslationUpdate(xml) ?: return
+        com.ethora.chat.core.store.MessageStore.applyTranslationUpdate(from, update.ids, update.translations)
+    }
+
+    /**
+     * On-demand translation IQ (web `requestTranslation.xmpp.ts`, T3). Never throws.
+     */
+    suspend fun requestTranslation(roomJid: String, archiveId: String, lang: String, timeoutMs: Long = 30_000L): TranslationRequestResult {
+        if (!isAuthenticated) return TranslationRequestResult.Failed("not-connected")
+        val id = "translation-${System.currentTimeMillis()}-${(Math.random() * 1_000_000).toInt()}"
+        val deferred = CompletableDeferred<TranslationRequestResult>()
+        mamCollectors[id] = collector@{ stanza ->
+            val reply = stanza.xml.orEmpty()
+            val result = if (stanza.type == "error") {
+                when (val condition = MessageErrorXml.parse(reply)?.condition) {
+                    "service-unavailable", "feature-not-implemented" -> TranslationRequestResult.Unsupported
+                    else -> TranslationRequestResult.Failed(condition ?: "error")
+                }
+            } else {
+                MessageTranslationXml.parseTranslationIqResult(reply)?.let { TranslationRequestResult.Done(it) }
+                    ?: TranslationRequestResult.Failed("bad-response")
+            }
+            if (!deferred.isCompleted) deferred.complete(result)
+        }
+        return try {
+            if (!sendRaw(MessageTranslationXml.translationRequestIq(id, roomJid, archiveId, lang))) {
+                TranslationRequestResult.Failed("not-connected")
+            } else {
+                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() } ?: TranslationRequestResult.Failed("timeout")
+            }
+        } finally {
+            mamCollectors.remove(id)
+        }
+    }
+
     private fun parseAndHandleEditMessage(xml: String) {
         try {
             // Extract <replace> element with id and text attributes
@@ -1243,6 +1292,12 @@ class XMPPWebSocketConnection(
             // Notify delegate
             clientWrapper?.let { client ->
                 delegate?.onMessageEdited(client, roomJid, messageId, newText)
+            }
+            // The delegate's edit dropped the old translations; the relay may bring new ones (T2).
+            val translations = MessageTranslationXml.parseTranslations(xml)
+            val pending = MessageTranslationXml.hasPendingMark(xml)
+            if (translations != null || pending) {
+                com.ethora.chat.core.store.MessageStore.applyEditTranslations(roomJid, messageId, translations, pending)
             }
         } catch (e: Exception) {
             Log.e(TAG, "❌ Error parsing edit message stanza", e)

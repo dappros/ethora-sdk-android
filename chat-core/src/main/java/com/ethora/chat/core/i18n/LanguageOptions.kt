@@ -45,10 +45,41 @@ fun languageLabel(id: String): String {
  * Choices for a language card. [configured] tags (from `settings.languages.*`) replace the
  * built-in list when at least one is a valid tag. Port of the React Native `languageSettings.ts`.
  */
-fun languageChoices(configured: List<String>?): List<LanguageOption> {
-    val list = configured.orEmpty()
-        .mapNotNull { canonicalLocale(it) }
-        .distinct()
-        .map { LanguageOption(it, languageLabel(it)) }
-    return list.ifEmpty { LANGUAGE_OPTIONS }
+fun languageChoices(configured: List<String>?): List<LanguageOption> =
+    canonicalOptions(configured).ifEmpty { LANGUAGE_OPTIONS }
+
+/** Valid tags canonicalized ("en-ca" -> "en-CA"), deduplicated, order kept, invalid dropped. */
+fun canonicalOptions(tags: List<String>?): List<LanguageOption> = tags.orEmpty()
+    .mapNotNull { canonicalLocale(it) }
+    .distinct()
+    .map { LanguageOption(it, languageLabel(it)) }
+
+/**
+ * Chat (translation) languages (RN `languageSettings.ts`, T6): `settings.languages.chatLanguages`
+ * when set, else `translates.languages` when present (even empty: no translation server), else
+ * the built-in list.
+ */
+fun chatLanguageChoices(settingsChatLanguages: List<String>?, translateLanguages: List<String>?): List<LanguageOption> {
+    canonicalOptions(settingsChatLanguages).takeIf { it.isNotEmpty() }?.let { return it }
+    if (translateLanguages != null) return canonicalOptions(translateLanguages)
+    return LANGUAGE_OPTIONS
+}
+
+/**
+ * Interface languages: `settings.languages.appLanguages` when set, else `translates.languages`
+ * limited to the languages the SDK has captions for, else the built-in list.
+ */
+fun appLanguageChoices(settingsAppLanguages: List<String>?, translateLanguages: List<String>?): List<LanguageOption> {
+    canonicalOptions(settingsAppLanguages).takeIf { it.isNotEmpty() }?.let { return it }
+    canonicalOptions(translateLanguages)
+        .filter { ChatI18n.toBaseLanguage(it.id) in ChatI18n.BUILTIN_LANGUAGES }
+        .takeIf { it.isNotEmpty() }?.let { return it }
+    return LANGUAGE_OPTIONS
+}
+
+/** Tick for [optionId] when the reader picked [selected]: exact tag, else the same base language. */
+fun isLanguageSelected(optionId: String, selected: String?, options: List<LanguageOption>): Boolean {
+    if (selected.isNullOrBlank()) return false
+    if (options.any { it.id.equals(selected, ignoreCase = true) }) return optionId.equals(selected, ignoreCase = true)
+    return ChatI18n.toBaseLanguage(optionId) == ChatI18n.toBaseLanguage(selected)
 }

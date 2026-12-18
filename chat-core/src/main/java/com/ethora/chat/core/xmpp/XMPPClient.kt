@@ -48,6 +48,11 @@ class XMPPClient(
     private val resolvedSettings: XMPPSettings = settings
         ?: throw IllegalArgumentException("ChatConfig.xmppSettings is required")
 
+    init {
+        // The latest client answers on-demand translation requests for the session.
+        com.ethora.chat.core.i18n.OnDemandTranslation.requester = { room, id, lang -> requestTranslation(room, id, lang) }
+    }
+
     private enum class HistoryPriority(val weight: Int) {
         ACTIVE(3),
         SEND_ACK(2),
@@ -1578,6 +1583,11 @@ class XMPPClient(
      * XMPP host, used to address a peer as `localpart@host` for call signals.
      */
     fun xmppHost(): String = host
+
+    /** On-demand translation of an archived message (web `requestTranslationStanza`). Never throws. */
+    suspend fun requestTranslation(roomJid: String, archiveId: String, lang: String): com.ethora.chat.core.i18n.TranslationRequestResult =
+        webSocketConnection?.takeIf { useWebSocket }?.requestTranslation(roomJid, archiveId, lang)
+            ?: com.ethora.chat.core.i18n.TranslationRequestResult.Failed("not-connected")
 
     /**
      * Sends one call-signalling stanza (see [com.ethora.chat.core.call.CallService]).

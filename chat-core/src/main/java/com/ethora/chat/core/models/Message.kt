@@ -65,7 +65,11 @@ data class Message(
     val clientEncrypted: String? = null,
     /** XEP-0184 delivery receipts: local part of each recipient -> time they were received.
      *  Session-only (not in MessageEntity), mirrors web Message.receivedBy. */
-    val receivedBy: Map<String, Long>? = null
+    val receivedBy: Map<String, Long>? = null,
+    /** Async translation is on its way (`<translation-pending xmlns="ethora:translate"/>`). Session only. */
+    val translationPending: Boolean = false,
+    /** When the pending mark was set locally (edit or on-demand request), epoch ms. Session only. */
+    val translationPendingSince: Long? = null
 )
 
 /**

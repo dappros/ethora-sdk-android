@@ -79,7 +79,10 @@ fun LanguageSelectorDialog(onDismiss: () -> Unit) {
     val sendEnabled = sendEnabledPick != false
     val canChooseMode = canReaderChooseTranslateMode(translates)
     val effectiveMode = resolveTranslateMode(translates, readerMode)
-    val showLanguageList = translates?.showLanguageList != false
+    val choices = com.ethora.chat.core.i18n.chatLanguageChoices(
+        config?.settings?.languages?.chatLanguages, translates?.languages
+    )
+    val showLanguageList = translates?.showLanguageList != false && choices.isNotEmpty()
     val selected = chatLanguage?.let { canonicalLocale(it) }
 
     AlertDialog(
@@ -126,8 +129,8 @@ fun LanguageSelectorDialog(onDismiss: () -> Unit) {
                     }
                 }
                 if (showLanguageList) {
-                    LANGUAGE_OPTIONS.forEach { option ->
-                        val isSelected = selected != null && option.id.equals(selected, ignoreCase = true)
+                    choices.forEach { option ->
+                        val isSelected = com.ethora.chat.core.i18n.isLanguageSelected(option.id, selected, choices)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()

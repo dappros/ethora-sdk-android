@@ -149,14 +149,14 @@ fun AccountSettingsScreen(
                     SettingsCard(title = t("modal.profile.preferences"), hint = t("modal.profile.languageHint")) {
                         LanguageChoiceGroup(
                             title = t("settings.language.appTitle"),
-                            options = languageChoices(languages?.appLanguages),
+                            options = com.ethora.chat.core.i18n.appLanguageChoices(languages?.appLanguages, config?.translates?.languages),
                             selectedTag = uiLanguage,
                             onSelect = { id -> scope.launch { AccountService.setAppLanguage(id) } }
                         )
                         HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
                         LanguageChoiceGroup(
                             title = t("settings.language.chatTitle"),
-                            options = languageChoices(languages?.chatLanguages),
+                            options = com.ethora.chat.core.i18n.chatLanguageChoices(languages?.chatLanguages, config?.translates?.languages),
                             selectedTag = chatLanguage ?: uiLanguage,
                             onSelect = { id -> scope.launch { AccountService.setChatLanguage(id) } }
                         )
