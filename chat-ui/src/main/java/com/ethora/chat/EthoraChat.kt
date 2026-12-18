@@ -827,6 +827,13 @@ fun Chat(
         // Push: handle pending notification JID → open the room
         val pendingJid by PushNotificationManager.pendingNotificationJid.collectAsState()
         var selectedRoom by remember { mutableStateOf<com.ethora.chat.core.models.Room?>(null) }
+
+        // A room we were removed from (kick, destroy, offline removal) closes if it is open.
+        LaunchedEffect(Unit) {
+            com.ethora.chat.core.store.RoomRemoval.removed.collect { jid ->
+                if (selectedRoom?.jid == jid) selectedRoom = null
+            }
+        }
         
         LaunchedEffect(pendingJid, rooms.size) {
             val jid = pendingJid
@@ -953,6 +960,23 @@ fun Chat(
         // Call UI (incoming ring, outgoing ring, active session). Hosted here so a
         // call rings on any screen. Renders nothing while idle or when calls are off.
         CallOverlayHost(videoCalls = config.videoCalls, xmppClient = xmppClient)
+        ChatToastHost()
+    }
+}
+
+/** Shows [com.ethora.chat.core.store.ChatToasts] raised by logic without a screen of its own. */
+@Composable
+private fun ChatToastHost() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        com.ethora.chat.core.store.ChatToasts.events.collect { toast ->
+            val text = listOfNotNull(toast.title, toast.text).joinToString("\n")
+            android.widget.Toast.makeText(
+                context.applicationContext,
+                text,
+                if (toast.long) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 }
 

@@ -213,8 +213,14 @@ data class FileUploadResult(
     val userId: String? = null,
     val duration: String? = null,
     val waveForm: String? = null,
-    val attachmentId: String? = null
+    val attachmentId: String? = null,
+    /** The server flagged the file (Trust & Safety); the message then carries `isSensitive`. */
+    val sensitive: Boolean = false,
+    val sensitiveCategory: String? = null
 )
+
+/** `POST /v2/files/secure` refused the file as explicit content (422 `UPLOAD_BLOCKED_SENSITIVE`). */
+class UploadBlockedSensitiveException : Exception("upload_blocked_sensitive")
 
 /**
  * Auth API helper functions
@@ -287,7 +293,7 @@ object AuthAPIHelper {
 
     private sealed class UploadAttempt {
         class Done(val result: FileUploadResult?) : UploadAttempt()
-        class Rejected(val code: Int) : UploadAttempt()
+        class Rejected(val code: Int, val errorCode: String? = null) : UploadAttempt()
         object Failed : UploadAttempt()
     }
 
@@ -316,7 +322,9 @@ object AuthAPIHelper {
                 is UploadAttempt.Done -> return attempt.result
                 is UploadAttempt.Failed -> return null
                 is UploadAttempt.Rejected -> {
-                    if (attempt.code == 401 || attempt.code == 413) return null
+                    if (isBlockedSensitive(attempt)) throw UploadBlockedSensitiveException()
+                    // 422 never falls back: the legacy route would bypass the content check.
+                    if (attempt.code == 401 || attempt.code == 413 || attempt.code == 422) return null
                     secureUploadUnavailable = true
                     android.util.Log.w(
                         "AuthAPIHelper",
@@ -329,8 +337,23 @@ object AuthAPIHelper {
             api.uploadFile(authHeader, "*/*", part, encryptedFlag)
         }) {
             is UploadAttempt.Done -> attempt.result
+            is UploadAttempt.Rejected -> if (isBlockedSensitive(attempt)) throw UploadBlockedSensitiveException() else null
             else -> null
         }
+    }
+
+    private fun isBlockedSensitive(attempt: UploadAttempt.Rejected): Boolean =
+        attempt.code == 422 && attempt.errorCode == "UPLOAD_BLOCKED_SENSITIVE"
+
+    /** Error code of a REST error body: `code`, else `error.code`, else `errorCode`. */
+    internal fun errorCodeOf(body: String?): String? = try {
+        val root = com.google.gson.JsonParser.parseString(body.orEmpty()).takeIf { it.isJsonObject }?.asJsonObject
+        fun JsonObject.str(key: String) = get(key)?.takeIf { it.isJsonPrimitive }?.asString
+        root?.str("code")
+            ?: root?.get("error")?.takeIf { it.isJsonObject }?.asJsonObject?.str("code")
+            ?: root?.str("errorCode")
+    } catch (_: Exception) {
+        null
     }
 
     private const val SECURE_UPLOAD_PATH = "v2/files/secure"
@@ -373,6 +396,7 @@ object AuthAPIHelper {
             var currentToken = token
             var hasRefreshedToken = false
             var lastCode = -1
+            var lastErrorCode: String? = null
             while (true) {
                 var shouldRetryWithRefreshedToken = false
                 for (authHeader in buildAuthHeaders(currentToken)) {
@@ -390,6 +414,7 @@ object AuthAPIHelper {
                     val code = response.code()
                     lastCode = code
                     val errorBody = response.errorBody()?.string()
+                    lastErrorCode = errorCodeOf(errorBody)
                     android.util.Log.w(
                         "AuthAPIHelper",
                         "File upload failed with auth=${if (authHeader.startsWith("Bearer ")) "bearer" else "raw"}: $code ${response.message()} body=${errorBody ?: "<empty>"}"
@@ -419,7 +444,7 @@ object AuthAPIHelper {
             }
 
             android.util.Log.e("AuthAPIHelper", "File upload failed for all authorization header variants (baseUrl=$baseUrl)")
-            UploadAttempt.Rejected(lastCode)
+            UploadAttempt.Rejected(lastCode, lastErrorCode)
         } catch (e: Exception) {
             android.util.Log.e("AuthAPIHelper", "File upload exception", e)
             UploadAttempt.Failed
@@ -483,7 +508,9 @@ object AuthAPIHelper {
             userId = string("userId"),
             duration = string("duration"),
             waveForm = string("waveForm"),
-            attachmentId = string("attachmentId") ?: string("_id") ?: string("id")
+            attachmentId = string("attachmentId") ?: string("_id") ?: string("id"),
+            sensitive = string("sensitive")?.equals("true", ignoreCase = true) == true,
+            sensitiveCategory = string("sensitiveCategory")?.takeIf { it.isNotBlank() }
             )
         } catch (e: Exception) {
             android.util.Log.e("AuthAPIHelper", "toFileUploadResult failed", e)

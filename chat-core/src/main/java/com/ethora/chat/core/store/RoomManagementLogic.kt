@@ -11,19 +11,23 @@ import com.ethora.chat.core.networking.PublicChatsPage
  */
 object RoomManagementLogic {
 
-    /** A report category: [id] is the English value sent to the API, [labelKey] the UI string key. */
-    data class ReportCategory(val id: String, val labelKey: String)
+    /**
+     * A report category: [id] is its English name, [labelKey] the UI string key and [api] the
+     * lowercase category the server accepts (web `helpers/reportRoom.ts`; `violance` is the
+     * server's spelling). Anything else gets 422.
+     */
+    data class ReportCategory(val id: String, val labelKey: String, val api: String = "other")
 
     /** Web `ModalReportChat`: the six fixed categories, then `Other` (which asks for details). */
     val REPORT_CATEGORIES: List<ReportCategory> = listOf(
-        ReportCategory("Spam", "report.category.spam"),
-        ReportCategory("Violence", "report.category.violence"),
-        ReportCategory("Child Abuse", "report.category.childAbuse"),
-        ReportCategory("Pornography", "report.category.pornography"),
-        ReportCategory("Personal Details", "report.category.personalDetails"),
-        ReportCategory("Illegal Drugs", "report.category.illegalDrugs")
+        ReportCategory("Spam", "report.category.spam", "spam"),
+        ReportCategory("Violence", "report.category.violence", "violance"),
+        ReportCategory("Child Abuse", "report.category.childAbuse", "other"),
+        ReportCategory("Pornography", "report.category.pornography", "pornography"),
+        ReportCategory("Personal Details", "report.category.personalDetails", "personal details"),
+        ReportCategory("Illegal Drugs", "report.category.illegalDrugs", "illegal drugs")
     )
-    val OTHER_CATEGORY = ReportCategory("Other", "report.category.other")
+    val OTHER_CATEGORY = ReportCategory("Other", "report.category.other", "other")
 
     /** `Other` needs the reporter's own words; the fixed categories send an empty text. */
     fun canSubmitReport(category: ReportCategory?, text: String): Boolean = when {
@@ -32,8 +36,15 @@ object RoomManagementLogic {
         else -> true
     }
 
-    fun reportText(category: ReportCategory, text: String): String =
-        if (category.id == OTHER_CATEGORY.id) text.trim() else ""
+    /**
+     * The server needs a non-empty `text`: details prefixed with the English name when the pick
+     * is folded into `other` (e.g. "Child Abuse: x"), else the English name alone.
+     */
+    fun reportText(category: ReportCategory, text: String): String {
+        val prefix = if (category.api == "other" && category.id != OTHER_CATEGORY.id) category.id else ""
+        val details = if (category.id == OTHER_CATEGORY.id) text.trim() else ""
+        return listOf(prefix, details).filter { it.isNotEmpty() }.joinToString(": ").ifEmpty { category.id }
+    }
 
     /** Only a moderator of a group chat adds or removes members (web ChatProfileModal). */
     fun canManageMembers(room: Room): Boolean =

@@ -1848,7 +1848,8 @@ class XMPPClient(
             while (status == ConnectionStatus.ONLINE && connection?.isConnected == true) {
                 delay(pingIntervalMs)
                 try {
-                    if (!pingInFlight && connection != null) {
+                    // D3: sends still awaiting their echo mean a busy server, not a dead stream.
+                    if (!pingInFlight && connection != null && !SendWatchdog.hasAwaiting()) {
                         pingInFlight = true
                         val pingManager = PingManager.getInstanceFor(connection)
                         if (pingManager != null) {

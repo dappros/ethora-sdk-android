@@ -389,6 +389,11 @@ object MessageStore {
                 return@launch
             }
             val index = roomMessages.indexOfFirst { it.id == messageId && it.pending == true }
+            // A text send under the resend watchdog fails there (60 s), not on this 30 s backstop.
+            if (index >= 0 && com.ethora.chat.core.xmpp.SendWatchdog.isAwaiting(messageId)) {
+                pendingTimeoutScheduled.remove(key)
+                return@launch
+            }
             if (index >= 0) {
                 // Pending didn't transition out within the timeout window — the
                 // server never echoed this message. Clear `pending` so the
@@ -789,6 +794,36 @@ object MessageStore {
      * confirmed bubble (pending=false, sendFailed=null) — in which case the
      * caller's signal arrived AFTER the server echo and must be discarded.
      */
+    /** True while the row with [messageId] (id or xmppId) is still waiting for its echo. */
+    fun isPending(roomJid: String, messageId: String): Boolean =
+        _messages.value[roomJid].orEmpty().any { (it.id == messageId || it.xmppId == messageId) && it.pending == true }
+
+    /**
+     * Server dedup answered `<conflict/>` for a resent copy (web `confirmMessageDelivered`):
+     * the server already has it, so it is delivered. Returns false when no row has that id.
+     */
+    fun confirmDelivered(roomJid: String, messageId: String): Boolean {
+        val currentMessages = _messages.value.toMutableMap()
+        val roomMessages = currentMessages[roomJid]?.toMutableList() ?: return false
+        var matched = false
+        for (i in roomMessages.indices) {
+            val m = roomMessages[i]
+            if (m.id != messageId && m.xmppId != messageId) continue
+            matched = true
+            if (m.pending == true || m.sendFailed == true) {
+                roomMessages[i] = m.copy(pending = false, sendFailed = false)
+                persistMessage(roomJid, roomMessages[i])
+            }
+        }
+        if (!matched) return false
+        val sorted = withDelimiter(roomJid, roomMessages.filterNot { it.id == "delimiter-new" }.sortedForUi())
+        currentMessages[roomJid] = sorted
+        _messages.value = currentMessages
+        updateRoomLastMessage(roomJid, sorted)
+        com.ethora.chat.core.store.RoomStore.updatePendingCount(roomJid, sorted)
+        return true
+    }
+
     fun markSendFailedIfStillPending(roomJid: String, messageId: String): Boolean {
         val currentMessages = _messages.value.toMutableMap()
         val roomMessages = currentMessages[roomJid]?.toMutableList() ?: return false
@@ -877,6 +912,7 @@ object MessageStore {
         // Reset the pending-timeout dedup set so a fresh login can re-arm
         // timers cleanly even if the previous session left stale entries.
         pendingTimeoutScheduled.clear()
+        com.ethora.chat.core.xmpp.SendWatchdog.clear()
         // Clear persistence (background)
         persistenceScope.launch {
             messageCache?.clearAllMessages()

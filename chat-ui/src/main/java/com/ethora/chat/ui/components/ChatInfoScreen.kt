@@ -213,7 +213,7 @@ fun ChatInfoScreen(
         ReportRoomDialog(
             room = shown,
             onDismiss = { showReport = false },
-            onResult = { ok -> toast(if (ok) t("toast.success") else t("toast.error")) }
+            onResult = { ok -> toast(if (ok) t("toast.reportSent") else t("toast.reportFailed")) }
         )
     }
     if (showAddMember) {

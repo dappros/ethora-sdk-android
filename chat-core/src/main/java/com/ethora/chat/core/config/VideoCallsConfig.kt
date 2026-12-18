@@ -12,8 +12,8 @@ data class VideoCallsConfig(
     val enabled: Boolean = false,
     /** LiveKit server URL, e.g. `wss://your-project.livekit.cloud`. */
     val livekitUrl: String = "",
-    /** Room types that can host a call. Web default: `["private"]`. */
-    val allowedRoomTypes: List<String> = listOf("private"),
+    /** Room types that can host a call. Web default: `["private", "group"]`. */
+    val allowedRoomTypes: List<String> = listOf("private", "group"),
     /** Show the audio-only call button next to the video call button. Off by default. */
     val enableAudioCalls: Boolean = false,
     /** Start a video call with the camera already on. Default true. */

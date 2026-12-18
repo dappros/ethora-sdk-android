@@ -24,7 +24,11 @@ data class ParsedCallPush(
     /** The call is for a group room (always LiveKit). */
     val isGroup: Boolean,
     /** `p2p` or `livekit` (default, also for pushes that predate the field). */
-    val mode: String
+    val mode: String,
+    /** Server ring deadline (epoch ms), when the push carried one. */
+    val expiresAt: Long? = null,
+    /** Server answer deadline (epoch ms), when the push carried one. */
+    val answerUntil: Long? = null
 ) {
     val isP2p: Boolean get() = mode == CallStanzas.MODE_P2P
 }
@@ -70,7 +74,8 @@ object CallPush {
         return ParsedCallPush(
             callId = pick(d, listOf("callId", "callid", "callID")).takeIf { it.isNotEmpty() },
             token = pick(d, listOf("callToken", "livekitToken", "token")).takeIf { it.isNotEmpty() },
-            kind = if (kindRaw == "audio") CallKind.AUDIO else CallKind.VIDEO,
+            // The server default is audio: only an explicit `video` is a video call.
+            kind = if (kindRaw == "video") CallKind.VIDEO else CallKind.AUDIO,
             roomBareName = roomRef?.substringBefore("@")?.ifEmpty { roomRef },
             roomRef = roomRef,
             // Push text is untrusted: sanitised, and never a raw chat name.
@@ -82,9 +87,29 @@ object CallPush {
             ),
             isGroup = mode == CallStanzas.MODE_LIVEKIT &&
                 pick(d, listOf("group", "isGroup")).lowercase().let { it == "true" || it == "1" },
-            mode = mode
+            mode = mode,
+            expiresAt = epochMs(pick(d, listOf("expiresAt"))),
+            answerUntil = epochMs(pick(d, listOf("answerUntil")))
         )
     }
+
+    private fun epochMs(raw: String): Long? =
+        raw.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }?.toLong()
+
+    /**
+     * Last moment Answer is offered for a push (web callPush freshness):
+     * `expiresAt' = min(expiresAt, jwt.exp)`, `answerUntil' = min(answerUntil, expiresAt' - 5 s)`.
+     * Null when the push says nothing about its window (the ring then uses the default 55 s).
+     */
+    fun answerUntil(parsed: ParsedCallPush, now: Long = System.currentTimeMillis()): Long? {
+        val jwtExp = CallStanzas.jwtExpiresAtMs(parsed.token)
+        val expires = listOfNotNull(parsed.expiresAt, jwtExp).minOrNull()
+        val fromExpires = expires?.let { it - CallTiming.CALL_ANSWER_BUFFER_MS }
+        return listOfNotNull(parsed.answerUntil, fromExpires).minOrNull()
+    }
+
+    /** Notification key: `callId`, else `room:<bare room>`, else `incoming-call`. */
+    fun notificationKey(parsed: ParsedCallPush): String = HandledCalls.key(parsed.callId, parsed.roomBareName)
 }
 
 /** Texts of the incoming-call notification, built from a push payload. */
@@ -99,5 +124,5 @@ object CallPushText {
     }
 
     /** The caller's name, or a neutral label (never a raw chat name). */
-    fun body(parsed: ParsedCallPush): String = parsed.callerName.ifBlank { "Unknown caller" }
+    fun body(parsed: ParsedCallPush): String = parsed.callerName.ifBlank { "Incoming call" }
 }

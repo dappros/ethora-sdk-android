@@ -99,6 +99,8 @@ interface P2PCallDeps {
 class P2PCallEvents(
     /** The offer/answer exchange completed: media is now negotiating. */
     val onNegotiated: () -> Unit = {},
+    /** Caller: the first answer arrived (before negotiation completes); stop the ringback. */
+    val onAnswerReceived: () -> Unit = {},
     /** Media is flowing for the first time. */
     val onConnected: () -> Unit = {},
     /** The peer ended the call (hang up, decline, their own failure). */
@@ -114,7 +116,8 @@ data class P2PTimings(
     // While nobody has answered, the offer and candidates are sent again: a callee that was
     // still reconnecting (woken by push) missed the first copy, and the stanzas are not
     // stored for later. Duplicates are no-ops there.
-    val offerResendMs: List<Long> = listOf(4_000, 10_000)
+    // Every 4 s through the whole 60 s ring window (web P2PCallController, DPP-890).
+    val offerResendMs: List<Long> = (1..14).map { it * 4_000L }
 )
 
 class P2PCallController(
@@ -134,6 +137,7 @@ class P2PCallController(
     private val negotiator = P2PNegotiator(params.callId, params.role, params.peerLocal)
     private val policy = IceRestartPolicy()
     private val jobs = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+    private val answerReceived = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val _snapshot = MutableStateFlow(
         P2PSnapshot(
@@ -723,6 +727,7 @@ class P2PCallController(
             when (command) {
                 is NegotiatorCommand.ApplyOffer -> applyOffer(command)
                 is NegotiatorCommand.ApplyAnswer -> {
+                    if (answerReceived.compareAndSet(false, true)) events.onAnswerReceived()
                     connection.setRemoteAwait(SessionDescription(SessionDescription.Type.ANSWER, command.sdp))
                     runCommands(negotiator.markRemoteApplied())
                     onNegotiated()

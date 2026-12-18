@@ -22,9 +22,11 @@ import kotlinx.coroutines.launch
  * CONNECTING or IN_CALL.
  */
 object CallService {
-    /** How long an outgoing call rings before it is reported as unanswered (web: 30 s). */
-    const val OUTGOING_CALL_TIMEOUT_MS = 30_000L
-    const val NO_ANSWER_MESSAGE = "No answer - call timed out"
+    /** Web `CALL_NO_ANSWER_MESSAGE`: the overlay shows it as the status, not as a failure. */
+    const val NO_ANSWER_MESSAGE = "No answer"
+
+    /** Poll step of the ring timers; deadlines can move when the server sends `expiresAt`. */
+    private const val TIMER_STEP_MS = 1_000L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
@@ -88,7 +90,7 @@ object CallService {
 
         CallStore.startOutgoingCall(
             roomJid = room.jid,
-            roomName = dialName,
+            roomName = CallStanzas.sanitizeCallName(dialName).takeIf { it.isNotEmpty() },
             roomBareName = chatName,
             kind = kind,
             peerXmppUsername = peerXmpp
@@ -137,7 +139,8 @@ object CallService {
             mode = result.mode,
             group = result.group ?: false,
             livekitUrl = result.livekitUrl,
-            iceServers = result.iceServers
+            iceServers = result.iceServers,
+            ringExpiresAt = result.expiresAt
         )
         if (!stillCurrent && result.isP2p) {
             reportEnded(result.callId)
@@ -155,14 +158,18 @@ object CallService {
     /** Callee accepts the ringing call. The UI then connects with the token (LiveKit) or runs the p2p session. */
     fun acceptIncoming() {
         CallStore.acceptIncomingCall()
+        val snap = CallStore.snapshot()
+        if (snap.phase == CallPhase.CONNECTING) HandledCalls.mark(snap.callId, snap.roomBareName)
     }
 
     /** Callee declines: the caller is told, and the local ring is dismissed. */
     fun declineIncoming(client: XMPPClient?) {
         val snap = CallStore.snapshot()
         sendStateSignal(client, "declined", snap)
-        // A p2p call has no LiveKit webhook: the server learns about the decline from us.
-        if (snap.isP2p) CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.DECLINE, snap.callId)
+        // p2p has no LiveKit webhook, and a 1:1 LiveKit decline from a push may have no live
+        // socket: the REST decline tears the call down and tells the caller. Groups never decline.
+        if (!snap.isGroup) CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.DECLINE, snap.callId)
+        HandledCalls.mark(snap.callId, snap.roomBareName)
         CallStore.reset()
     }
 
@@ -176,6 +183,7 @@ object CallService {
         if (snap.phase == CallPhase.IDLE) return
         val state = if (snap.phase == CallPhase.REQUESTING) "cancelled" else "ended"
         writeLocalLog(snap, selfUsername)
+        HandledCalls.mark(snap.callId, snap.roomBareName)
         sendStateSignal(client, state, snap)
         if (snap.isP2p) reportEnded(snap.callId)
         CallStore.reset()
@@ -208,12 +216,53 @@ object CallService {
         CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.END, callId)
     }
 
+    /**
+     * Caller: at the result deadline (ring end + 5 s) a dial still unanswered shows "No answer".
+     * No `cancelled` is sent: the server publishes the missed outcome itself (DPP-890).
+     */
     private fun scheduleNoAnswerTimeout(startedAt: Long?) {
+        if (startedAt == null) return
         scope.launch {
-            delay(OUTGOING_CALL_TIMEOUT_MS)
-            val snap = CallStore.snapshot()
-            if (snap.phase == CallPhase.REQUESTING && snap.startedAt == startedAt) {
-                reportError(NO_ANSWER_MESSAGE)
+            while (true) {
+                val snap = CallStore.snapshot()
+                if (snap.phase != CallPhase.REQUESTING || snap.direction != CallDirection.OUTGOING ||
+                    snap.startedAt != startedAt
+                ) return@launch
+                val now = System.currentTimeMillis()
+                val deadline = CallTiming.outgoingResultDeadline(snap.ringExpiresAt, startedAt)
+                if (now >= deadline) {
+                    CallStore.setCallError(NO_ANSWER_MESSAGE)
+                    return@launch
+                }
+                delay(minOf(deadline - now, TIMER_STEP_MS))
+            }
+        }
+    }
+
+    /**
+     * Callee: the ring ends at `answerUntil`. Ends locally without signalling the caller (the
+     * server owns the missed outcome) and remembers the call so a replay never rings again.
+     */
+    fun armIncomingRingTimer() {
+        val ring = CallStore.snapshot()
+        if (ring.phase != CallPhase.RINGING_INCOMING) return
+        // The window is measured from the ring's own start, so a store clock and the wall clock never mix.
+        val armedAt = System.currentTimeMillis()
+        val ringStart = ring.startedAt ?: armedAt
+        scope.launch {
+            while (true) {
+                val snap = CallStore.snapshot()
+                if (snap.phase != CallPhase.RINGING_INCOMING || snap.callId != ring.callId ||
+                    snap.startedAt != ring.startedAt
+                ) return@launch
+                val until = snap.answerUntil ?: return@launch
+                val left = (armedAt + (until - ringStart)) - System.currentTimeMillis()
+                if (left <= 0) {
+                    HandledCalls.mark(snap.callId, snap.roomBareName)
+                    CallStore.reset()
+                    return@launch
+                }
+                delay(minOf(left, TIMER_STEP_MS))
             }
         }
     }

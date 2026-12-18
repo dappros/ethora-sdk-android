@@ -94,7 +94,9 @@ data class CallCreateResult(
     /** Public LiveKit URL when the server knows it. */
     val livekitUrl: String?,
     val iceServers: List<IceServerConfig>,
-    val ttlSeconds: Long?
+    val ttlSeconds: Long?,
+    /** Server ring deadline (epoch ms), next to [ttlSeconds] on newer servers. */
+    val expiresAt: Long? = null
 ) {
     val isP2p: Boolean get() = mode == CallStanzas.MODE_P2P
 }
@@ -129,7 +131,10 @@ fun parseCallCreateResponse(data: JsonObject?, fallbackKind: CallKind): CallCrea
         group = group,
         livekitUrl = CallStanzas.normalizeLivekitUrl(d.stringOrNull("livekitUrl")),
         iceServers = if (mode == CallStanzas.MODE_P2P) normalizeIceServers(d.get("iceServers")) else emptyList(),
-        ttlSeconds = ttl?.takeIf { it.isFinite() && it > 0 }?.toLong()
+        ttlSeconds = ttl?.takeIf { it.isFinite() && it > 0 }?.toLong(),
+        expiresAt = d.get("expiresAt")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asDouble }.getOrNull() }
+            ?.takeIf { it.isFinite() && it > 0 }?.toLong()
     )
 }
 

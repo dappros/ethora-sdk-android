@@ -15,12 +15,30 @@ import java.util.Date
 object CallLogs {
     const val ID_PREFIX = "calllog-"
 
+    /** Server outcome of a call (web `callLog.outcome`). */
+    enum class Outcome { MISSED, DECLINED }
+
+    /** declined wins over missed; none when the stanza says neither. */
+    internal fun outcomeOf(signal: CallStanzas.Signal.State): Outcome? = when {
+        signal.declined -> Outcome.DECLINED
+        signal.missed && signal.hasMissedAttr -> Outcome.MISSED
+        else -> null
+    }
+
     /** True for a row built by this class (live, archived or local). */
     fun isCallLog(message: Message): Boolean = message.id.startsWith(ID_PREFIX)
 
-    fun body(direction: CallDirection, durationMs: Long): String {
+    fun body(
+        direction: CallDirection,
+        durationMs: Long,
+        outcome: Outcome? = null,
+        missedAttrPresent: Boolean = false
+    ): String {
         val safe = durationMs.coerceAtLeast(0L)
         val isOutgoing = direction == CallDirection.OUTGOING
+        if (outcome == Outcome.DECLINED) return "Declined"
+        val missed = outcome == Outcome.MISSED || (outcome == null && !missedAttrPresent && safe == 0L)
+        if (missed) return if (isOutgoing) "No answer" else "Missed call"
         return if (safe > 0) {
             "${if (isOutgoing) "Outgoing" else "Incoming"} call · ${formatDuration(safe)}"
         } else {
@@ -64,7 +82,9 @@ object CallLogs {
         durationMs: Long?,
         roomJid: String,
         selfXmppUsername: String,
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        outcome: Outcome? = null,
+        missedAttrPresent: Boolean = false
     ): Message {
         val callerLocal = callerXmppUsername.orEmpty().substringBefore("@").trim()
         val selfLocal = selfXmppUsername.substringBefore("@").trim()
@@ -79,7 +99,9 @@ object CallLogs {
             durationMs = durationMs ?: 0L,
             roomJid = roomJid,
             senderXmppUsername = selfXmppUsername,
-            now = now
+            now = now,
+            outcome = outcome,
+            missedAttrPresent = missedAttrPresent
         )
     }
 
@@ -89,14 +111,16 @@ object CallLogs {
         durationMs: Long,
         roomJid: String,
         senderXmppUsername: String,
-        now: Long
+        now: Long,
+        outcome: Outcome? = null,
+        missedAttrPresent: Boolean = false
     ): Message {
         val id = if (callId.isNotBlank()) "$ID_PREFIX$callId" else "$ID_PREFIX$now"
         return Message(
             id = id,
             user = User(id = senderXmppUsername.substringBefore("@")),
             date = Date(now),
-            body = body(direction, durationMs),
+            body = body(direction, durationMs, outcome, missedAttrPresent),
             roomJid = roomJid,
             timestamp = now,
             isSystemMessage = "true",

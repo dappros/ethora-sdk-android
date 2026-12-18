@@ -16,6 +16,8 @@ import com.ethora.chat.core.call.CallPush
 import com.ethora.chat.core.call.CallPushText
 import com.ethora.chat.core.call.CallService
 import com.ethora.chat.core.call.CallStore
+import com.ethora.chat.core.call.CallTiming
+import com.ethora.chat.core.call.HandledCalls
 import com.ethora.chat.core.networking.CallsAPIHelper
 
 /**
@@ -31,7 +33,6 @@ object IncomingCallNotifier {
     const val EXTRA_DATA = "ethora_call_data"
     private const val CHANNEL_ID = "ethora_incoming_call"
     private const val NOTIFICATION_ID = 7422
-    private const val RING_TIMEOUT_MS = 45_000L
 
     @Volatile
     private var pendingAnswer: Map<String, String>? = null
@@ -41,8 +42,15 @@ object IncomingCallNotifier {
         if (!CallPush.isCallPush(data)) return false
         val app = context.applicationContext
         ensureChannel(app)
-        val parsed = CallPush.parse(data)
+        val now = System.currentTimeMillis()
         val payload = HashMap(data)
+        // A push without a deadline gets one from its arrival, so a later Answer keeps the original window.
+        if (payload["expiresAt"].isNullOrBlank()) payload["expiresAt"] = (now + CallTiming.CALL_RING_TIMEOUT_MS).toString()
+        val parsed = CallPush.parse(payload)
+        if (HandledCalls.isHandled(parsed.callId, parsed.roomBareName, now)) return false
+        val answerUntil = CallPush.answerUntil(parsed, now) ?: (now + CallTiming.CALL_RING_TIMEOUT_MS - CallTiming.CALL_ANSWER_BUFFER_MS)
+        // Too late to answer: an expired call never rings.
+        if (answerUntil <= now) return false
 
         val answer = (app.packageManager.getLaunchIntentForPackage(app.packageName) ?: return false).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -68,7 +76,7 @@ object IncomingCallNotifier {
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setOngoing(true)
             .setAutoCancel(false)
-            .setTimeoutAfter(RING_TIMEOUT_MS)
+            .setTimeoutAfter(answerUntil - now)
             .setContentIntent(answerIntent)
             .setFullScreenIntent(answerIntent, true)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declineIntent)
@@ -114,8 +122,9 @@ object IncomingCallNotifier {
         if (ringing.callId != null && ringing.callId == parsed.callId) {
             CallService.declineIncoming(null)
         } else {
-            // The app was not running: tell the server so the caller is not left ringing.
-            CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.DECLINE, parsed.callId)
+            // The app was not running: tell the server so the caller is not left ringing (1:1 only).
+            if (!parsed.isGroup) CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.DECLINE, parsed.callId)
+            HandledCalls.mark(parsed.callId, parsed.roomBareName)
         }
     }
 

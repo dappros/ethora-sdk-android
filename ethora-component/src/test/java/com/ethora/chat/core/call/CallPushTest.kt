@@ -52,7 +52,7 @@ class CallPushTest {
         assertEquals("Ann Lee", CallPushText.body(audio))
         val group = CallPush.parse(mapOf("callId" to "c", "kind" to "video", "callToken" to "t", "group" to "1"))
         assertEquals("Incoming group video call", CallPushText.title(group))
-        assertEquals("a nameless caller is not shown as a raw id", "Unknown caller", CallPushText.body(group))
+        assertEquals("a nameless caller is not shown as a raw id", "Incoming call", CallPushText.body(group))
     }
 
     @Test

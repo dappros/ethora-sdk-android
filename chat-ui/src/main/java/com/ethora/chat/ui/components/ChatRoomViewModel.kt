@@ -1023,7 +1023,7 @@ class ChatRoomViewModel(
                     // server gets opaque bytes under a random name, the key goes in the stanza body.
                     val sealRoom = E2eeRuntime.isE2eeRoom(working.roomJid)
                     var sealedKey: String? = null
-                    val uploadResult = withContext(Dispatchers.IO) {
+                    val uploadResult = try { withContext(Dispatchers.IO) {
                         if (sealRoom) {
                             val sealed = try {
                                 SealedUpload.seal(
@@ -1058,6 +1058,9 @@ class ChatRoomViewModel(
                                 chatName = working.roomJid.substringBefore('@')
                             )
                         }
+                    } } catch (blocked: com.ethora.chat.core.networking.UploadBlockedSensitiveException) {
+                        withdrawBlockedMedia(working, blocked)
+                        return@forEach
                     }
                     if (uploadResult == null) {
                         markPendingMediaFailed(working, IllegalStateException("Upload failed"))
@@ -1187,6 +1190,26 @@ class ChatRoomViewModel(
         }
     }
 
+    /**
+     * The server refused a file as explicit content (web F1): never retried, the message is
+     * withdrawn entirely (no tombstone) and the sender is told why.
+     */
+    private fun withdrawBlockedMedia(item: PendingMediaSend, error: Throwable) {
+        PendingMediaSendQueue.remove(item.id, deleteLocalFile = true)
+        MessageStore.removeMessage(item.roomJid, item.messageId)
+        com.ethora.chat.core.store.ChatToasts.showKey(
+            "ts.upload.blocked", isError = true, titleKey = "ts.upload.blockedTitle", long = true
+        )
+        ChatEventDispatcher.emit(
+            ChatEvent.MessageFailed(
+                roomJid = item.roomJid,
+                messageType = MessageType.MEDIA,
+                error = error,
+                metadata = mapOf("fileName" to item.fileName, "mimeType" to item.mimeType)
+            )
+        )
+    }
+
     /** On Android `java.io.tmpdir` is the app's cache directory. */
     private fun appCacheDir(): File = File(System.getProperty("java.io.tmpdir") ?: ".")
 
@@ -1299,6 +1322,11 @@ class ChatRoomViewModel(
                 put("attachments", MessageAttachments.serialize(uploadResults.map { it.toMessageAttachment() }))
             }
             if (!caption.isNullOrBlank()) put("caption", caption)
+            // Trust & Safety: only when a file was flagged, so other stanzas stay byte-identical.
+            uploadResults.firstOrNull { it.sensitive }?.let { flagged ->
+                put("isSensitive", "true")
+                flagged.sensitiveCategory?.takeIf { it.isNotBlank() }?.let { put("sensitiveCategory", it) }
+            }
             // Web parity: a reply to a message carries the parent reference JSON.
             put("isReply", (replyToMessageId != null).toString())
             put("showInChannel", "true")

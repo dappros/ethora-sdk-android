@@ -175,7 +175,7 @@ fun CallOverlayHost(
                 )
                 call.phase == CallPhase.RINGING_INCOMING -> RingCard(
                     title = incomingTitle(call),
-                    subtitle = if (call.kind == CallKind.AUDIO) "Audio call" else "Video call",
+                    subtitle = ringSubtitle(call),
                     name = call.roomName,
                     kind = call.kind,
                     incoming = true,
@@ -186,12 +186,12 @@ fun CallOverlayHost(
                     onDismiss = null
                 )
                 call.phase == CallPhase.ERROR -> RingCard(
-                    title = "Call failed",
-                    subtitle = "Please try again later",
+                    title = if (isNoAnswer(call)) CallService.NO_ANSWER_MESSAGE else "Call failed",
+                    subtitle = if (isNoAnswer(call)) ringSubtitle(call) else "Please try again later",
                     name = call.roomName,
                     kind = call.kind,
                     incoming = false,
-                    errorMessage = call.error,
+                    errorMessage = call.error.takeUnless { isNoAnswer(call) },
                     onAccept = null,
                     onDecline = null,
                     onCancel = null,
@@ -212,9 +212,9 @@ fun CallOverlayHost(
                 else -> RingCard(
                     title = if (call.phase == CallPhase.CONNECTING) "Connecting…" else "Calling…",
                     subtitle = if (call.phase == CallPhase.CONNECTING) {
-                        "Connecting to room"
+                        if (call.isP2p) "Connecting…" else "Connecting to room"
                     } else {
-                        if (call.kind == CallKind.AUDIO) "Audio call" else "Video call"
+                        ringSubtitle(call)
                     },
                     name = call.roomName,
                     kind = call.kind,
@@ -303,7 +303,23 @@ internal fun formatCallDuration(totalSeconds: Long): String {
 }
 
 private fun incomingTitle(call: CallState): String =
-    "Incoming ${if (call.kind == CallKind.AUDIO) "audio" else "video"} call"
+    "Incoming ${if (call.isGroup) "group " else ""}${if (call.kind == CallKind.AUDIO) "audio" else "video"} call"
+
+private fun isNoAnswer(call: CallState): Boolean =
+    call.phase == CallPhase.ERROR && call.error == CallService.NO_ANSWER_MESSAGE
+
+/** Web `ringingSubtitle`: "<person> is calling in <room>" for a group ring once both are known. */
+internal fun ringSubtitle(call: CallState): String {
+    val noun = if (call.kind == CallKind.AUDIO) "Audio call" else "Video call"
+    val label = if (call.isGroup) "Group ${noun.lowercase()}" else noun
+    val caller = call.callerName.orEmpty()
+    val room = call.roomName.orEmpty()
+    return if (call.direction == CallDirection.INCOMING && call.isGroup && caller.isNotBlank() && room.isNotBlank()) {
+        "$caller is calling in $room"
+    } else {
+        label
+    }
+}
 
 @Composable
 private fun RingCard(
@@ -335,11 +351,11 @@ private fun RingCard(
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
-        CallAvatar(name = name.orEmpty().ifBlank { if (incoming) "Unknown caller" else "Call" }, size = 120.dp)
+        CallAvatar(name = name.orEmpty().ifBlank { if (incoming) "Incoming call" else "Call" }, size = 120.dp)
 
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
-                text = name?.takeIf { it.isNotBlank() } ?: if (incoming) "Unknown caller" else "Call",
+                text = name?.takeIf { it.isNotBlank() } ?: if (incoming) "Incoming call" else "Call",
                 fontSize = 24.sp,
                 fontWeight = FontWeight.Normal,
                 color = MaterialTheme.colorScheme.onSurface

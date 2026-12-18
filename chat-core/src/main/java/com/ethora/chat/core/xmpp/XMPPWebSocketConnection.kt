@@ -1566,7 +1566,53 @@ class XMPPWebSocketConnection(
         }
         Log.d(TAG, "📤 Sent message to $fixedRoomJid: $body (ID: $messageId)")
         Log.d(TAG, "📤 Message XML: ${message.take(500)}")
+        SendWatchdog.track(SendWatchdog.Entry(messageId, fixedRoomJid, message, System.currentTimeMillis()))
+        armSendWatchdog(messageId)
         return messageId
+    }
+
+    /** D2: every 10 s resend the same stanza until its echo, fail offline or after 60 s. */
+    private fun armSendWatchdog(messageId: String) {
+        scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(SendWatchdog.PENDING_WATCHDOG_MS)
+                val entry = SendWatchdog.entry(messageId) ?: return@launch
+                val pending = com.ethora.chat.core.store.MessageStore.isPending(entry.roomJid, messageId)
+                when (val action = SendWatchdog.decide(entry, System.currentTimeMillis(), isAuthenticated, pending)) {
+                    SendWatchdog.Action.Drop -> {
+                        SendWatchdog.forget(messageId)
+                        return@launch
+                    }
+                    SendWatchdog.Action.Extend -> SendWatchdog.update(entry.copy(extendedOffline = true))
+                    SendWatchdog.Action.Resend -> {
+                        Log.d(TAG, "Resending $messageId (no echo yet)")
+                        if (!sendRaw(entry.stanza)) {
+                            failSend(entry, "Send failed: resend rejected")
+                            return@launch
+                        }
+                    }
+                    is SendWatchdog.Action.Fail -> {
+                        failSend(entry, action.reason)
+                        return@launch
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fails a send: no silent resend later, the bubble offers Retry, the host hears about it. */
+    private fun failSend(entry: SendWatchdog.Entry, reason: String) {
+        SendWatchdog.forget(entry.id)
+        if (!com.ethora.chat.core.store.MessageStore.markSendFailedIfStillPending(entry.roomJid, entry.id)) return
+        com.ethora.chat.core.store.LogStore.error(TAG, "$reason id=${entry.id} room=${entry.roomJid}", category = "xmpp-send")
+        com.ethora.chat.core.store.ChatEventDispatcher.emit(
+            com.ethora.chat.core.config.ChatEvent.MessageFailed(
+                roomJid = entry.roomJid,
+                messageType = com.ethora.chat.core.config.MessageType.TEXT,
+                error = IllegalStateException(reason),
+                metadata = mapOf("messageId" to entry.id)
+            )
+        )
     }
     
     /** Encrypted stanza for an outgoing text in an e2ee room, or null to send the plain one. */
@@ -1884,32 +1930,21 @@ class XMPPWebSocketConnection(
             val type = extractAttribute(xml, "type")
             val presenceId = extractAttribute(xml, "id")
             
-            // Handle room kicked (presence type="unavailable" with status codes 110 and 321)
-            if (type == "unavailable") {
-                val hasStatus110 = xml.contains("code=\"110\"") || xml.contains("code='110'")
-                val hasStatus321 = xml.contains("code=\"321\"") || xml.contains("code='321'")
-                
-                if (hasStatus110 && hasStatus321) {
-                    val roomJid = from.split("/").firstOrNull() ?: return
-                    Log.d(TAG, "🚫 User was kicked from room: $roomJid")
-                    com.ethora.chat.core.store.RoomStore.removeRoom(roomJid)
-                    scope.launch {
-                        try {
-                            com.ethora.chat.core.store.RoomStore.setRooms(
-                                com.ethora.chat.core.networking.RoomsAPIHelper.getRooms()
-                            )
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Room list refresh after kick failed", e)
-                        }
-                    }
-                    return
-                }
+            // Forced exit (kick, ban, destroy) and a join refused while we were offline (web F11/F12).
+            RoomExitRules.forcedExitRoom(xml, from, type, resolveOccupantNick())?.let { roomJid ->
+                Log.d(TAG, "🚫 Removed from room: $roomJid")
+                com.ethora.chat.core.store.RoomRemoval.onForcedExit(roomJid)
+                return
+            }
+            RoomExitRules.joinRefusedRoom(xml, from, type)?.let { roomJid ->
+                com.ethora.chat.core.store.RoomRemoval.onJoinRefused(roomJid)
+                return
             }
             
             // Another occupant joined, left or was kicked (web onPresenceInRoom).
             // Our own echo is skipped: the membership of our own join is the REST load.
             val occupantNick = from.substringAfter('/', "")
-            if (occupantNick.isNotEmpty() && occupantNick != resolveOccupantNick()) {
+            if (occupantNick.isNotEmpty() && !occupantNick.equals(resolveOccupantNick(), ignoreCase = true)) {
                 val itemTag = Regex("<item\\b[^>]*>").find(xml)?.value
                 val roomJidOfPresence = from.substringBefore('/')
                 val roomForPresence = com.ethora.chat.core.store.RoomStore.getRoomByJid(roomJidOfPresence)
@@ -2160,6 +2195,25 @@ class XMPPWebSocketConnection(
         try {
             val from = extractAttribute(xml, "from") ?: return
             val roomJid = from.split("/").firstOrNull() ?: return
+            val id = extractAttribute(xml, "id").orEmpty()
+            val error = MessageErrorXml.parse(xml)
+            if (id.isNotEmpty() && error != null) {
+                // D1: mod_message_dedup dropped a resent copy, the server already has it.
+                if (error.condition == "conflict" &&
+                    com.ethora.chat.core.store.MessageStore.confirmDelivered(roomJid, id)
+                ) {
+                    SendWatchdog.forget(id)
+                    com.ethora.chat.core.store.LogStore.info(TAG, "message_error duplicate_confirmed id=$id room=$roomJid")
+                    return
+                }
+                // Any other rejection of a send we are waiting on fails it at once.
+                SendWatchdog.entry(id)?.let { entry ->
+                    if (error.condition != "conflict") {
+                        failSend(entry, SendWatchdog.rejectionReason(error.condition, error.text))
+                        return
+                    }
+                }
+            }
             
             // Check for "not-authorized" or "forbidden" errors
             val hasNotAuthorized = xml.contains("not-authorized") || xml.contains("not_authorized")
