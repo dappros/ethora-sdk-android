@@ -78,7 +78,9 @@ data class Message(
     /** The sender's name was masked by a suspension ("Suspended account"). */
     val senderMasked: Boolean = false,
     /** Why a send failed, e.g. [FAILED_PEER_SUSPENDED] (no Retry then). */
-    val failedReason: String? = null
+    val failedReason: String? = null,
+    /** A scheduled-call invite (`<data type="scheduledCall">`), rendered as a card. */
+    val scheduledCall: com.ethora.chat.core.call.booking.ScheduledCallMeta? = null
 ) {
     companion object {
         const val FAILED_PEER_SUSPENDED = "peer-suspended"

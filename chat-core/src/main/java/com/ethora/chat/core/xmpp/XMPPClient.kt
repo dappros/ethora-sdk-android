@@ -1289,6 +1289,9 @@ class XMPPClient(
                 sensitiveCategory = TrustSafetyXml.sensitiveOf(dataXml).second,
                 moderation = moderation,
                 senderMasked = TrustSafetyXml.isMaskedSender(senderFirstName, senderLastName, fullName),
+                scheduledCall = com.ethora.chat.core.call.booking.ScheduledCallRules.parseMeta(
+                    ReactionStanza.parseAttributes(dataXml.substringBefore('>'))
+                ),
                 unencrypted = unencryptedFlag,
                 e2eeKeys = e2eeKeysAttr,
                 clientEncrypted = clientEncryptedAttr

@@ -880,6 +880,16 @@ fun ChatRoomView(
                                 return@items
                             }
 
+                            // Scheduled-call invite: one card per slug, the newest message wins (web
+                            // collapseScheduledCallMessages); it takes precedence over the system path.
+                            message.scheduledCall?.let { meta ->
+                                val newest = messages.lastOrNull { it?.scheduledCall?.slug == meta.slug }
+                                if (newest?.id == message.id) {
+                                    com.ethora.chat.ui.call.booking.ScheduledCallCard(meta = meta, room = room)
+                                }
+                                return@items
+                            }
+
                             // Admin-broadcast / system message — render a centered
                             // banner instead of a chat bubble (web parity:
                             // MessageContainer.tsx renders <SystemMessage> when

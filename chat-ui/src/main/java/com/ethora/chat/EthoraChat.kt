@@ -838,6 +838,22 @@ fun Chat(
             }
         }
 
+        // Scheduled calls: rooms opened by a link or a reminder, and held links once ready.
+        val appContextForBooking = androidx.compose.ui.platform.LocalContext.current.applicationContext
+        val connectionForBooking by ConnectionStore.state.collectAsState()
+        LaunchedEffect(Unit) {
+            com.ethora.chat.core.call.booking.ScheduledCallOpener.init(appContextForBooking)
+            com.ethora.chat.core.call.booking.ScheduledCallOpener.openRoom.collect { jid ->
+                RoomStore.getRoomByJid(jid)?.let { room ->
+                    RoomStore.setCurrentRoom(room)
+                    selectedRoom = room
+                }
+            }
+        }
+        LaunchedEffect(connectionForBooking.status, currentUser?.xmppUsername) {
+            com.ethora.chat.core.call.booking.ScheduledCallOpener.tryOpenPending()
+        }
+
         // Shared chat links (web F18): open the room in place and jump to the message.
         LaunchedEffect(Unit) {
             com.ethora.chat.core.store.ChatLinks.open.collect { target ->
@@ -986,6 +1002,7 @@ fun Chat(
         // Call UI (incoming ring, outgoing ring, active session). Hosted here so a
         // call rings on any screen. Renders nothing while idle or when calls are off.
         CallOverlayHost(videoCalls = config.videoCalls, xmppClient = xmppClient)
+        com.ethora.chat.ui.call.booking.ScheduledCallPreJoinHost(xmppClient = xmppClient)
         ChatToastHost()
 
         // Own account suspended or archived (web F7): the notice replaces the chat, XMPP stays down.

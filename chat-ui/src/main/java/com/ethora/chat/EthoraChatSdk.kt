@@ -1,5 +1,7 @@
 package com.ethora.chat
 
+import com.ethora.chat.core.call.booking.ScheduledCallOpener
+import com.ethora.chat.core.call.booking.ScheduledCallRules
 import android.content.Context
 import com.ethora.chat.core.persistence.ChatDatabase
 import com.ethora.chat.core.persistence.ChatPersistenceManager
@@ -75,10 +77,33 @@ object EthoraChatSdk {
      */
     @JvmStatic
     fun handlePushPayload(data: Map<String, String?>): Boolean {
+        // A scheduled-call reminder opens the pre-join sheet, before the generic room open.
+        if (ScheduledCallOpener.handleScheduledCallPush(data)) return true
         val jid = PushNotificationManager.roomJidFromPayload(data) ?: return false
         PushNotificationManager.setPendingNotificationJid(jid)
         return true
     }
+
+    /** Opens `https://<host>/call/<slug>` or `<scheme>://call/<slug>`; false for any other URL. */
+    @JvmStatic
+    fun handleScheduledCallUrl(url: String): Boolean = ScheduledCallOpener.handleScheduledCallUrl(url)
+
+    /** Slug of a scheduled-call link, or null. */
+    @JvmStatic
+    fun parseScheduledCallLink(url: String): String? = ScheduledCallOpener.parseScheduledCallLink(url)
+
+    /** Extra https hosts and custom schemes for call links; callable before the chat is shown. */
+    @JvmStatic
+    fun configureScheduledCallLinks(hosts: List<String>? = null, schemes: List<String>? = null) =
+        ScheduledCallOpener.configureScheduledCallLinks(hosts, schemes)
+
+    /** Opens a scheduled call by slug (held until signed in and connected). */
+    @JvmStatic
+    fun openScheduledCall(slug: String): ScheduledCallOpener.Outcome = ScheduledCallOpener.openScheduledCall(slug)
+
+    /** True for a reminder push (`type = scheduledCallReminder`). */
+    @JvmStatic
+    fun isScheduledCallReminderPush(data: Map<String, String?>): Boolean = ScheduledCallRules.isReminderPush(data)
 
     /**
      * Tear down runtime SDK state without touching persisted data.
