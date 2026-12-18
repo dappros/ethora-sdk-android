@@ -747,6 +747,21 @@ class XMPPWebSocketConnection(
                 return
             }
 
+            // 0b. Trust & Safety, before every other handler: a suspended-peer bounce carries our
+            //     own payload back, and a moderation notice is never a chat row.
+            if (!xml.contains("urn:xmpp:mam:2") && xml.contains(TrustSafetyXml.MODERATION_NS)) {
+                val inner = unwrapMucSubInnerMessage(xml)
+                if (stanzaType == "error" && TrustSafetyXml.isSuspendedBounce(inner)) {
+                    handleSuspendedBounce(inner)
+                    return
+                }
+                TrustSafetyXml.notice(inner)?.let { notice ->
+                    val room = extractAttribute(inner, "from")?.substringBefore('/')
+                    if (!room.isNullOrBlank()) com.ethora.chat.core.store.MessageStore.applyModerationNotice(room, notice)
+                    return
+                }
+            }
+
             // 1. Message error
             if (stanzaType == "error") {
                 parseAndHandleMessageError(xml)
@@ -1013,7 +1028,8 @@ class XMPPWebSocketConnection(
                     ?: TimestampUtils.getTimestampFromUnknown(messageId).takeIf { it > 0 }
                     ?: System.currentTimeMillis()
 
-            if (!hasBody && !hasMedia && !hasData) {
+            val moderation = TrustSafetyXml.marker(xml)
+            if (!hasBody && !hasMedia && !hasData && moderation == null) {
                 Log.d(TAG, "⚠️ Skipping message: no body, media, or data, messageId=$messageId. XML: ${xml.take(500)}")
                 return
             }
@@ -1128,6 +1144,10 @@ class XMPPWebSocketConnection(
                 langSource = MessageTranslationXml.parseSource(xml),
                 translationPending = MessageTranslationXml.parseTranslations(xml) == null &&
                     MessageTranslationXml.hasPendingMark(xml),
+                isSensitive = TrustSafetyXml.sensitiveOf(dataXml).first,
+                sensitiveCategory = TrustSafetyXml.sensitiveOf(dataXml).second,
+                moderation = moderation,
+                senderMasked = TrustSafetyXml.isMaskedSender(senderFirstName, senderLastName, fullName),
                 unencrypted = unencrypted,
                 e2eeKeys = e2eeKeys,
                 clientEncrypted = clientEncrypted
@@ -1217,6 +1237,51 @@ class XMPPWebSocketConnection(
      * Parse and handle edit message stanza
      * Matches web: onEditMessage in stanzaHandlers.ts
      */
+    /**
+     * The chat server bounced our message: the recipient is suspended (web F6). The peer is the
+     * sender of the bounce, or the other member of a private room.
+     */
+    private fun handleSuspendedBounce(xml: String) {
+        val from = extractAttribute(xml, "from").orEmpty().substringBefore('/')
+        val id = extractAttribute(xml, "id").orEmpty()
+        val room = com.ethora.chat.core.store.RoomStore.getRoomByJid(from)
+        val self = com.ethora.chat.core.store.UserStore.currentUser.value?.xmppUsername.orEmpty().substringBefore('@')
+        val peer = if (room != null) {
+            room.members.orEmpty().map { it.xmppUsername.orEmpty().substringBefore('@') }
+                .firstOrNull { it.isNotEmpty() && it != self }
+        } else {
+            from.substringBefore('@')
+        }
+        peer?.let { com.ethora.chat.core.store.SuspendedPeers.markSuspended(it) }
+        if (id.isNotEmpty()) {
+            SendWatchdog.forget(id)
+            com.ethora.chat.core.store.MessageStore.markPeerSuspended(id, room?.jid)
+        }
+        // An outgoing call to that peer ends with the notice.
+        val call = com.ethora.chat.core.call.CallStore.snapshot()
+        if (peer != null && call.phase != com.ethora.chat.core.call.CallPhase.IDLE &&
+            call.peerXmppUsername?.substringBefore('@') == peer
+        ) {
+            com.ethora.chat.core.call.CallStore.setCallError(com.ethora.chat.core.store.ChatToasts.tr("peer.suspended.notice"))
+        }
+    }
+
+    /** Web `getRoomAccess` (F17): disco#info of a room, classified. Never throws. */
+    suspend fun getRoomAccess(roomJid: String, timeoutMs: Long = 5_000L): RoomAccess {
+        if (!isAuthenticated) return RoomAccess.UNKNOWN
+        val id = "room-access-${System.currentTimeMillis()}"
+        val deferred = CompletableDeferred<RoomAccess>()
+        mamCollectors[id] = { stanza ->
+            if (!deferred.isCompleted) deferred.complete(RoomAccess.classify(stanza.type, stanza.xml.orEmpty()))
+        }
+        return try {
+            sendRaw("<iq type=\"get\" to=\"${escapeXml(roomJid)}\" id=\"$id\"><query xmlns=\"http://jabber.org/protocol/disco#info\"/></iq>")
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() } ?: RoomAccess.UNKNOWN
+        } finally {
+            mamCollectors.remove(id)
+        }
+    }
+
     /** `<translation-update>` from the bare room JID for a room we know (web T1). */
     private fun handleTranslationUpdate(xml: String) {
         val from = extractAttribute(xml, "from").orEmpty()

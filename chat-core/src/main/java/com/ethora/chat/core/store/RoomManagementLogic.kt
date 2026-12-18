@@ -46,6 +46,40 @@ object RoomManagementLogic {
         return listOf(prefix, details).filter { it.isNotEmpty() }.joinToString(": ").ifEmpty { category.id }
     }
 
+    /**
+     * Web `canLeaveRoom` (F10): a room listed in `defaultRooms` can be left only when it is
+     * `removable`; any other room can. JIDs compare bare and lowercased.
+     */
+    fun canLeaveRoom(jid: String?, defaultRooms: List<Room>?): Boolean {
+        val bare = jid?.substringBefore('/')?.lowercase()?.takeIf { it.isNotBlank() } ?: return true
+        val entry = defaultRooms.orEmpty().firstOrNull { it.jid.substringBefore('/').lowercase() == bare } ?: return true
+        return entry.removable == true
+    }
+
+    fun isModerator(room: Room?): Boolean = room?.role?.lowercase() == "moderator"
+
+    /** Report is offered to everyone but the room's moderators (web F14). */
+    fun canReport(room: Room?): Boolean = !isModerator(room)
+
+    /** Delete chat and edit name/description: moderators of non-private rooms (web F14/F15). */
+    fun canManageRoom(room: Room?, roomConfigDisabled: Boolean): Boolean =
+        isModerator(room) && room?.type != RoomType.PRIVATE && !roomConfigDisabled
+
+    /** Peer of a 1:1 room (web F21): the member that is not me. */
+    fun privatePeer(room: Room?, selfXmppUsername: String?): com.ethora.chat.core.models.RoomMember? {
+        if (room?.type != RoomType.PRIVATE) return null
+        val self = selfXmppUsername.orEmpty().substringBefore('@')
+        return room.members.orEmpty().firstOrNull {
+            val local = it.xmppUsername.orEmpty().substringBefore('@')
+            local.isNotEmpty() && local != self
+        }
+    }
+
+    /** Room avatar: its icon, else for a 1:1 room the peer's photo (web F21). */
+    fun roomAvatar(room: Room?, selfXmppUsername: String?): String? =
+        room?.icon?.takeIf { it.isNotBlank() && it != "none" }
+            ?: privatePeer(room, selfXmppUsername)?.profileImage?.takeIf { it.isNotBlank() }
+
     /** Only a moderator of a group chat adds or removes members (web ChatProfileModal). */
     fun canManageMembers(room: Room): Boolean =
         room.role == "moderator" && room.type == RoomType.GROUP

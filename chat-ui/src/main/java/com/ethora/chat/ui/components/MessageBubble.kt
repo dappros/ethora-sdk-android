@@ -148,6 +148,23 @@ fun MessageBubble(
     val incomingBubbleColor = overrides.incomingBubbleBackground ?: MaterialTheme.colorScheme.surfaceVariant
     val outgoingTextColor = overrides.outgoingBubbleText ?: MaterialTheme.colorScheme.onPrimary
     val incomingTextColor = overrides.incomingBubbleText ?: MaterialTheme.colorScheme.onSurfaceVariant
+    val tsT = com.ethora.chat.ui.i18n.rememberChatTranslator()
+    val blockedIds by com.ethora.chat.core.store.BlockedUsers.ids.collectAsState()
+    val suspendedPeers by com.ethora.chat.core.store.SuspendedPeers.suspended.collectAsState()
+    val senderXmpp = message.user.xmppUsername ?: message.user.id
+    // A blocked sender's message is a muted row (web F8); the day separator stays outside.
+    if (!isUser && blockedIds.isNotEmpty() && com.ethora.chat.core.store.BlockedUsers.isBlocked(senderXmpp)) {
+        Text(
+            text = "${tsT("message.blockedUserName")}: ${tsT("message.blockedUser")}",
+            style = MaterialTheme.typography.bodySmall,
+            fontStyle = FontStyle.Italic,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+            modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp)
+        )
+        return
+    }
+    val senderSuspended = !isUser && !message.senderMasked &&
+        senderXmpp.substringBefore('@') in suspendedPeers
 
     Row(
         modifier = modifier
@@ -188,7 +205,10 @@ fun MessageBubble(
     ) {
         // Avatar for received messages (left side) - only show for other users
         if (!isUser) {
-            if (showAvatar) {
+            if (showAvatar && message.senderMasked) {
+                MaskedSenderAvatar(modifier = Modifier.size(40.dp))
+                Spacer(modifier = Modifier.width(12.dp))
+            } else if (showAvatar) {
                 UserAvatar(
                     user = message.user,
                     modifier = Modifier
@@ -212,14 +232,17 @@ fun MessageBubble(
         ) {
             // Username - only show if showUsername is true and not from user
             if (!isUser && showUsername) {
-                Text(
-                    text = message.user.fullName,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontWeight = FontWeight.Medium
-                    ),
-                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
-                    modifier = Modifier.padding(start = 8.dp, bottom = 6.dp)
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = if (message.senderMasked) tsT("user.suspendedAccount") else message.user.fullName,
+                        style = MaterialTheme.typography.labelSmall.copy(
+                            fontWeight = FontWeight.Medium
+                        ),
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
+                        modifier = Modifier.padding(start = 8.dp, bottom = 6.dp)
+                    )
+                    if (senderSuspended) SuspendedBadge(modifier = Modifier.padding(start = 6.dp, bottom = 6.dp))
+                }
             }
             
             Surface(
@@ -310,7 +333,7 @@ fun MessageBubble(
                                 fontStyle = FontStyle.Italic
                             )
                         }
-                    } else {
+                    } else ModeratedBody(message.moderation ?: com.ethora.chat.core.models.Moderation("none")) {
                         Column {
                             // Show quoted message if it exists
                             parentMessage?.let { parent ->
@@ -328,6 +351,7 @@ fun MessageBubble(
                                 // then the caption typed with them (web MediaCaption).
                                 val attachments = remember(message) { MessageAttachments.forMessage(message) }
                                 val partition = remember(attachments) { MessageAttachments.partition(attachments) }
+                                SensitiveMediaGate(message = message, isOwn = isUser) {
                                 Column(
                                     modifier = Modifier
                                         .padding(horizontal = 8.dp, vertical = 8.dp)
@@ -368,6 +392,7 @@ fun MessageBubble(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         )
                                     }
+                                }
                                 }
                             } else {
                                 // Show text message with formatting
@@ -524,7 +549,9 @@ fun MessageBubble(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = if (sendFailed) {
+                        text = if (sendFailed && message.failedReason == com.ethora.chat.core.models.Message.FAILED_PEER_SUSPENDED) {
+                            tsT("peer.suspended.notDelivered")
+                        } else if (sendFailed) {
                             "⚠ Sending failed. Tap to retry or delete."
                         } else {
                             when (pendingMediaStatus) {
@@ -674,7 +701,7 @@ private fun FormattedMessageText(
                     annotatedText.getStringAnnotations(tag = "URL", start = charOffset, end = charOffset)
                         .firstOrNull()
                         ?.let { annotation ->
-                            runCatching { uriHandler.openUri(annotation.item) }
+                            if (!com.ethora.chat.core.store.ChatLinks.handle(annotation.item)) runCatching { uriHandler.openUri(annotation.item) }
                         }
                 }
             )
@@ -880,7 +907,7 @@ private fun UrlPreviewCard(
     val previewText = MaterialTheme.colorScheme.onSurface
     Surface(
         modifier = modifier.clickable {
-            runCatching { uriHandler.openUri(url) }
+            if (!com.ethora.chat.core.store.ChatLinks.handle(url)) runCatching { uriHandler.openUri(url) }
         },
         shape = RoundedCornerShape(12.dp),
         color = previewBg

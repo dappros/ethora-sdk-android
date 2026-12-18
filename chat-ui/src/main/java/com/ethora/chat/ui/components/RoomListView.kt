@@ -113,16 +113,38 @@ private fun RoomListContent(
     // count on restart). Deriving it per render from the single source of
     // truth — the actual message list — avoids the "N sending" indicator
     // sticking after the message has already flipped to pending=false.
-    val enrichedRooms = remember(rooms, messagesByRoom) {
-        rooms.map { room ->
+    val blockedIds by com.ethora.chat.core.store.BlockedUsers.ids.collectAsState()
+    // Suspended badges for the peers of private chats (web F6).
+    LaunchedEffect(rooms.size) {
+        val me = com.ethora.chat.core.store.UserStore.currentUser.value?.xmppUsername
+        com.ethora.chat.core.store.SuspendedPeers.watch(
+            rooms.mapNotNull { com.ethora.chat.core.store.RoomManagementLogic.privatePeer(it, me)?.xmppUsername }
+        )
+    }
+    val enrichedRooms = remember(rooms, messagesByRoom, blockedIds) {
+        val me = com.ethora.chat.core.store.UserStore.currentUser.value?.xmppUsername
+        rooms.filterNot { room ->
+            // Private chats with a blocked user are hidden (web F8).
+            blockedIds.isNotEmpty() && com.ethora.chat.core.store.BlockedUsers.isBlocked(
+                com.ethora.chat.core.store.RoomManagementLogic.privatePeer(room, me)?.xmppUsername
+            )
+        }.map { room ->
             val roomMessages = messagesByRoom[room.jid] ?: emptyList()
             val livePending = roomMessages.count { it.pending == true }
             val base = room.copy(pendingMessages = livePending)
             if (roomMessages.isNotEmpty()) {
                 val lastMessage = roomMessages.lastOrNull()
                 lastMessage?.let { msg ->
+                    // A moderated message is still the latest, shown by its state (web F4).
+                    val moderated = when (msg.moderation?.action) {
+                        com.ethora.chat.core.models.Moderation.HIDDEN -> com.ethora.chat.core.store.ChatToasts.tr("ts.message.hidden")
+                        com.ethora.chat.core.models.Moderation.BLUR -> com.ethora.chat.core.store.ChatToasts.tr(
+                            if (msg.moderation?.isPersonal == true) "ts.message.blurredPersonalShort" else "ts.message.blurredShort"
+                        )
+                        else -> null
+                    }
                     val lastMessageModel = com.ethora.chat.core.models.LastMessage(
-                        body = msg.body,
+                        body = moderated ?: msg.body,
                         date = msg.date,
                         emoji = msg.reaction?.values?.firstOrNull()?.emoji?.firstOrNull(),
                         locationPreview = msg.locationPreview,
@@ -442,7 +464,9 @@ private fun RoomListItem(
     onClick: () -> Unit
 ) {
     // Get room icon or generate initials
-    val roomIcon = room.icon
+    val roomIcon = com.ethora.chat.core.store.RoomManagementLogic.roomAvatar(
+        room, com.ethora.chat.core.store.UserStore.currentUser.value?.xmppUsername
+    )
     val roomInitials = getRoomInitials(room.title)
     val backgroundColor = getColorForName(room.title)
     

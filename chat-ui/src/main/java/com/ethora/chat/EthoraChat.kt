@@ -834,6 +834,29 @@ fun Chat(
                 if (selectedRoom?.jid == jid) selectedRoom = null
             }
         }
+
+        // Shared chat links (web F18): open the room in place and jump to the message.
+        LaunchedEffect(Unit) {
+            com.ethora.chat.core.store.ChatLinks.open.collect { target ->
+                val room = RoomStore.getRoomByJid(target.roomJid) ?: runCatching {
+                    // Not in the list yet: join by presence and add it from the single-room API.
+                    xmppClient?.let { client -> launch { runCatching { client.ensureRoomPresence(target.roomJid, 2_000, false, "chat_link") } } }
+                    val api = com.ethora.chat.core.networking.RoomManagementAPIHelper.getRoomByName(target.roomJid.substringBefore('@'))
+                    com.ethora.chat.core.models.createRoomFromApi(api, target.roomJid.substringAfter('@')).also { RoomStore.addRoom(it) }
+                }.getOrNull()
+                if (room != null) {
+                    RoomStore.setCurrentRoom(room)
+                    selectedRoom = room
+                    target.messageId?.let { com.ethora.chat.core.store.JumpRequestStore.request(room.jid, listOf(it)) }
+                }
+            }
+        }
+
+        // Blocked users (web F8): hydrate once per signed-in user when the feature is on.
+        val signedInUser by UserStore.currentUser.collectAsState()
+        LaunchedEffect(signedInUser?.xmppUsername, config.features) {
+            com.ethora.chat.core.store.BlockedUsers.hydrateIfNeeded()
+        }
         
         LaunchedEffect(pendingJid, rooms.size) {
             val jid = pendingJid
@@ -961,6 +984,15 @@ fun Chat(
         // call rings on any screen. Renders nothing while idle or when calls are off.
         CallOverlayHost(videoCalls = config.videoCalls, xmppClient = xmppClient)
         ChatToastHost()
+
+        // Own account suspended or archived (web F7): the notice replaces the chat, XMPP stays down.
+        val accountBlocked by com.ethora.chat.core.store.AccountStatus.blocked.collectAsState()
+        accountBlocked?.let { info ->
+            LaunchedEffect(info) { xmppClient?.disconnect() }
+            androidx.compose.material3.Surface(modifier = Modifier.fillMaxSize()) {
+                com.ethora.chat.ui.components.AccountBlockedNotice(info = info, onSignOut = null)
+            }
+        }
     }
 }
 

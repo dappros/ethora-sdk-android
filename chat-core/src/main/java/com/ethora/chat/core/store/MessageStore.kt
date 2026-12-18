@@ -1031,6 +1031,55 @@ object MessageStore {
         }
     }
 
+    /**
+     * Live moderation notice (web `applyModerationNotice`, F4). Targets by stanza-id/origin-id,
+     * else every message of the sender `user`. Never a chat row, never unread.
+     */
+    fun applyModerationNotice(roomJid: String, notice: com.ethora.chat.core.xmpp.TrustSafetyXml.Notice) {
+        val ids = listOfNotNull(notice.stanzaId, notice.originId)
+        val user = notice.user?.lowercase()
+        val match: (Message) -> Boolean = { m ->
+            if (ids.isNotEmpty()) m.id in ids || m.xmppId in ids || m.archiveId in ids
+            else user != null && senderLocal(m) == user
+        }
+        val moderation = com.ethora.chat.core.models.Moderation(notice.action, notice.category, notice.by)
+        val masked = notice.maskName || notice.action == com.ethora.chat.core.models.Moderation.MASKED
+        mapRoomMessages(roomJid, match) { m ->
+            val base = if (masked) m.copy(senderMasked = true) else m
+            when (notice.action) {
+                com.ethora.chat.core.models.Moderation.RESTORE -> base.copy(
+                    moderation = base.moderation?.takeUnless { it.action == com.ethora.chat.core.models.Moderation.BLUR },
+                    senderMasked = false
+                )
+                com.ethora.chat.core.models.Moderation.DELETED -> base.copy(
+                    isDeleted = true, body = "", isMediafile = null, location = null, locationPreview = null,
+                    mimetype = null, fileName = null, attachments = null, reaction = null, moderation = moderation
+                )
+                com.ethora.chat.core.models.Moderation.HIDDEN -> base.copy(
+                    body = "", isMediafile = null, location = null, locationPreview = null, mimetype = null,
+                    fileName = null, originalName = null, attachments = null, caption = null, translations = null,
+                    isSensitive = false, moderation = moderation
+                )
+                com.ethora.chat.core.models.Moderation.BLUR -> base.copy(moderation = moderation)
+                else -> base
+            }
+        }
+        _messages.value[roomJid]?.let { updateRoomLastMessage(roomJid, it) }
+    }
+
+    private fun senderLocal(m: Message): String =
+        (m.user.xmppUsername ?: m.user.id).substringBefore('@').substringAfterLast('/').lowercase()
+
+    /** A send bounced because the recipient is suspended: failed for good, no Retry (F6). */
+    fun markPeerSuspended(messageId: String, roomJid: String?) {
+        val rooms = roomJid?.let { listOf(it) } ?: _messages.value.keys.toList()
+        for (room in rooms) {
+            mapRoomMessages(room, { it.id == messageId || it.xmppId == messageId }) {
+                it.copy(pending = false, sendFailed = true, failedReason = Message.FAILED_PEER_SUSPENDED)
+            }
+        }
+    }
+
     /** A translation that arrived before its message: attach it on insert. */
     private fun withBufferedTranslation(roomJid: String, message: Message): Message {
         val buffer = bufferedTranslations[roomJid] ?: return message

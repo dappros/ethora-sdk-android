@@ -66,6 +66,11 @@ object RoomRemoval {
         }
     }
 
+    /** A room left the list for another reason (blocking): an open chat screen for it closes. */
+    fun notifyRemoved(roomJid: String) {
+        _removed.tryEmit(roomJid)
+    }
+
     private fun removeLocally(roomJid: String) {
         val room = RoomStore.getRoomByJid(roomJid) ?: return
         RoomStore.removeRoom(room.jid)

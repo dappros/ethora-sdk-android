@@ -1148,9 +1148,12 @@ class XMPPClient(
             // dropping archived messages with body attributes, which is
             // what made "some messages omitted" in single-chat history.
             val body = extractBody(messageXml).orEmpty()
+            // A moderated message keeps its place without a body; a bodiless notice is not a row.
+            val moderation = TrustSafetyXml.marker(messageXml)
+                ?.takeIf { TrustSafetyXml.notice(messageXml) == null }
 
             // Skip if no body (might be presence or other non-chat message)
-            if (body.isBlank()) {
+            if (body.isBlank() && moderation == null) {
                 Log.d(TAG, "  Skipping message with no body")
                 return emptyList()
             }
@@ -1282,6 +1285,10 @@ class XMPPClient(
                 mainMessage = replyFields.mainMessage,
                 translations = MessageTranslationXml.parseTranslations(messageXml)?.takeIf { it.isNotEmpty() },
                 langSource = MessageTranslationXml.parseSource(messageXml),
+                isSensitive = TrustSafetyXml.sensitiveOf(dataXml).first,
+                sensitiveCategory = TrustSafetyXml.sensitiveOf(dataXml).second,
+                moderation = moderation,
+                senderMasked = TrustSafetyXml.isMaskedSender(senderFirstName, senderLastName, fullName),
                 unencrypted = unencryptedFlag,
                 e2eeKeys = e2eeKeysAttr,
                 clientEncrypted = clientEncryptedAttr
@@ -1316,6 +1323,11 @@ class XMPPClient(
      * Leave a room
      */
     suspend fun leaveRoom(roomJID: String): Boolean {
+        // A configured default room is left only when the host marked it removable (web F10).
+        if (!com.ethora.chat.core.store.RoomManagementLogic.canLeaveRoom(
+                roomJID, com.ethora.chat.core.store.ChatStore.getConfig()?.defaultRooms
+            )
+        ) return false
         return try {
             if (useWebSocket) {
                 webSocketConnection?.sendLeavePresence(roomJID)
@@ -1583,6 +1595,10 @@ class XMPPClient(
      * XMPP host, used to address a peer as `localpart@host` for call signals.
      */
     fun xmppHost(): String = host
+
+    /** Room access check by disco#info (web `getRoomAccess`). Never throws. */
+    suspend fun getRoomAccess(roomJid: String, timeoutMs: Long = 5_000L): RoomAccess =
+        webSocketConnection?.takeIf { useWebSocket }?.getRoomAccess(roomJid, timeoutMs) ?: RoomAccess.UNKNOWN
 
     /** On-demand translation of an archived message (web `requestTranslationStanza`). Never throws. */
     suspend fun requestTranslation(roomJid: String, archiveId: String, lang: String): com.ethora.chat.core.i18n.TranslationRequestResult =

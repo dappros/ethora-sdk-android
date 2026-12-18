@@ -10,6 +10,7 @@ import retrofit2.http.Body
 import retrofit2.http.DELETE
 import retrofit2.http.GET
 import retrofit2.http.HTTP
+import retrofit2.http.PATCH
 import retrofit2.http.PUT
 import retrofit2.http.POST
 import retrofit2.http.Path
@@ -58,6 +59,19 @@ interface RoomManagementAPI {
     @GET("chats/my/{chatName}")
     suspend fun getRoomByName(@Path("chatName") chatName: String): Response<ApiRoom>
 
+    /** Room metadata (web `patchMyChat`): any of title, description, picture; "" clears. */
+    @PATCH("chats/my/{chatName}")
+    suspend fun patchRoom(@Path("chatName") chatName: String, @Body body: Map<String, String>): Response<JsonElement>
+
+    @POST("chats/blocked")
+    suspend fun blockUser(@Body body: BlockUserRequest): Response<JsonElement>
+
+    @DELETE("chats/blocked/{user}")
+    suspend fun unblockUser(@Path("user") user: String): Response<JsonElement>
+
+    @GET("chats/blocked")
+    suspend fun getBlockedUsers(): Response<JsonElement>
+
     @GET("apps/users/{id}")
     suspend fun getUserV1(@Path("id") id: String): Response<JsonElement>
 
@@ -75,6 +89,8 @@ data class MuteEnvelope(val result: MuteResult? = null)
 data class MuteResult(val chatName: String? = null, val muted: Boolean? = null)
 
 data class ReportRoomRequest(val category: String, val text: String)
+
+data class BlockUserRequest(val user: String)
 
 data class UsersAccessRequest(val chatName: String, val members: List<String>)
 
@@ -182,6 +198,41 @@ object RoomManagementAPIHelper {
     }
 
     /** Delete a room on the server (moderators only). */
+    /** PATCH room metadata; only the given fields are sent. Throws on 403/404 and other errors. */
+    suspend fun patchRoom(
+        chatName: String,
+        title: String? = null,
+        description: String? = null,
+        picture: String? = null,
+        baseUrl: String = ChatStore.getEffectiveBaseUrl()
+    ) {
+        val body = buildMap {
+            title?.let { put("title", it) }
+            description?.let { put("description", it) }
+            picture?.let { put("picture", it) }
+        }
+        val response = api(baseUrl).patchRoom(chatName, body)
+        if (!response.isSuccessful) throw Exception("Error updating chat: ${response.code()}")
+    }
+
+    /** Block a user (web `blockUser`); idempotent on the server. */
+    suspend fun blockUser(user: String, baseUrl: String = ChatStore.getEffectiveBaseUrl()) {
+        val response = api(baseUrl).blockUser(BlockUserRequest(user))
+        if (!response.isSuccessful) throw Exception("Error blocking user: ${response.code()}")
+    }
+
+    suspend fun unblockUser(user: String, baseUrl: String = ChatStore.getEffectiveBaseUrl()) {
+        val response = api(baseUrl).unblockUser(user)
+        if (!response.isSuccessful) throw Exception("Error unblocking user: ${response.code()}")
+    }
+
+    /** xmppUsernames of the users the caller blocked (`items[].xmppUsername`). */
+    suspend fun getBlockedUsers(baseUrl: String = ChatStore.getEffectiveBaseUrl()): List<String> {
+        val response = api(baseUrl).getBlockedUsers()
+        if (!response.isSuccessful) throw Exception("Error loading blocked users: ${response.code()}")
+        return blockedUsernames(response.body())
+    }
+
     suspend fun deleteRoom(name: String, baseUrl: String = ChatStore.getEffectiveBaseUrl()) {
         val response = api(baseUrl).deleteRoom(DeleteRoomRequest(name))
         if (!response.isSuccessful) throw Exception("Error deleting room: ${response.code()}")
@@ -366,4 +417,18 @@ private fun JsonObject.stringOrNull(key: String): String? {
     val value = get(key) ?: return null
     if (value.isJsonNull || !value.isJsonPrimitive) return null
     return value.asString.takeIf { it.isNotEmpty() }
+}
+
+/** `{items:[{xmppUsername}]}` or `{blockedUsers:[...]}` (also inside `result`) to xmppUsernames. */
+internal fun blockedUsernames(body: JsonElement?): List<String> {
+    val root = body?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList()
+    val holder = root.get("result")?.takeIf { it.isJsonObject }?.asJsonObject ?: root
+    val items = (holder.get("items") ?: holder.get("blockedUsers"))?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
+    return items.mapNotNull { item ->
+        when {
+            item.isJsonObject -> item.asJsonObject.get("xmppUsername")?.takeIf { it.isJsonPrimitive }?.asString
+            item.isJsonPrimitive -> item.asString
+            else -> null
+        }?.takeIf { it.isNotBlank() }
+    }
 }

@@ -173,3 +173,26 @@ object RoomExitRules {
         return if (error.isNotEmpty() && FORBIDDEN.containsMatchIn(error)) bare else null
     }
 }
+
+/** Who may enter a room, from its disco#info (web `RoomAccess`). */
+enum class RoomAccess {
+    OPEN, MEMBERS_ONLY, NOT_FOUND, UNKNOWN;
+
+    companion object {
+        /** Features `muc_membersonly` / `muc_open`; errors item-not-found, forbidden, registration-required. */
+        fun classify(type: String?, xml: String): RoomAccess {
+            if (type == "error") {
+                return when (MessageErrorXml.parse(xml)?.condition) {
+                    "item-not-found" -> NOT_FOUND
+                    "forbidden", "registration-required" -> MEMBERS_ONLY
+                    else -> UNKNOWN
+                }
+            }
+            return when {
+                Regex("var=['\"]muc_membersonly['\"]").containsMatchIn(xml) -> MEMBERS_ONLY
+                Regex("var=['\"]muc_open['\"]").containsMatchIn(xml) -> OPEN
+                else -> UNKNOWN
+            }
+        }
+    }
+}

@@ -15,7 +15,9 @@ data class RoomMember(
     val name: String? = null,
     val role: String? = null,
     val lastActive: Long? = null,
-    val description: String? = null
+    val description: String? = null,
+    /** Avatar URL when the API sends it (used for the peer avatar of 1:1 rooms). */
+    val profileImage: String? = null
 )
 
 /**
@@ -108,7 +110,9 @@ data class Room(
     /** Per-user mute (web `IRoom.muted`). Null when the backend has not reported it. */
     val muted: Boolean? = null,
     /** Backend marked this room end-to-end encrypted. Only acted on when E2EE is enabled. */
-    val e2ee: Boolean = false
+    val e2ee: Boolean = false,
+    /** For an entry of `ChatConfig.defaultRooms`: the user may leave it. Default false (web F10). */
+    val removable: Boolean? = null
 )
 
 /**

@@ -314,6 +314,17 @@ fun ChatRoomView(
     
     // Selected user for profile view
     val selectedUser by UserStore.selectedUser.collectAsState()
+    // Suspended peers (web F6): a 1:1 with a suspended account has no composer and no calls.
+    val suspendedPeers by com.ethora.chat.core.store.SuspendedPeers.suspended.collectAsState()
+    val selfLocal = UserStore.currentUser.value?.xmppUsername.orEmpty().substringBefore('@')
+    val privatePeer = if (room.type == com.ethora.chat.core.models.RoomType.PRIVATE) {
+        room.members.orEmpty().map { it.xmppUsername.orEmpty().substringBefore('@') }
+            .firstOrNull { it.isNotEmpty() && it != selfLocal }
+    } else null
+    val peerSuspended = privatePeer != null && privatePeer in suspendedPeers
+    LaunchedEffect(room.jid, room.members?.size) {
+        com.ethora.chat.core.store.SuspendedPeers.watch(room.members.orEmpty().map { it.xmppUsername })
+    }
     
     // Get saved scroll position or default to 0 (bottom in reverse layout)
     val savedScrollPosition = remember(room.jid) { 
@@ -771,7 +782,7 @@ fun ChatRoomView(
                     onSearchClick = if (searchEnabled) ({ showSearch = true }) else null,
                     showLanguageButton = com.ethora.chat.core.i18n.shouldShowLanguageSelector(config?.translates),
                     trailingActions = {
-                        CallHeaderButtons(
+                        if (!peerSuspended) CallHeaderButtons(
                             room = room,
                             xmppClient = xmppClient,
                             videoCalls = config?.videoCalls
@@ -1130,8 +1141,21 @@ fun ChatRoomView(
                                             onQuoteClick = { parent -> viewModel.jumpToQuotedMessage(parent) },
                                             onAvatarClick = { user ->
                                                 val disableProfiles = config?.disableProfilesInteractions == true
-                                                if (!disableProfiles && user.name != "Deleted User") {
-                                                    UserStore.setSelectedUser(user)
+                                                if (!disableProfiles && user.name != "Deleted User" && !message.senderMasked) {
+                                                    // The message copy is stale: prefer the room's member record per field (web F22).
+                                                    val local = (user.xmppUsername ?: user.id).substringBefore('@')
+                                                    val member = room.members.orEmpty().firstOrNull {
+                                                        it.xmppUsername.orEmpty().substringBefore('@') == local
+                                                    }
+                                                    UserStore.setSelectedUser(
+                                                        if (member == null) user else user.copy(
+                                                            firstName = member.firstName?.takeIf { it.isNotBlank() } ?: user.firstName,
+                                                            lastName = member.lastName?.takeIf { it.isNotBlank() } ?: user.lastName,
+                                                            profileImage = member.profileImage?.takeIf { it.isNotBlank() } ?: user.profileImage,
+                                                            description = member.description?.takeIf { it.isNotBlank() } ?: user.description,
+                                                            xmppUsername = member.xmppUsername ?: user.xmppUsername ?: local
+                                                        )
+                                                    )
                                                 }
                                             }
                                         )
@@ -1489,7 +1513,14 @@ fun ChatRoomView(
                     }
                     viewModel.sendStopTyping()
                 }
-            ChatInput(
+            if (peerSuspended) {
+                Text(
+                    text = com.ethora.chat.ui.i18n.rememberChatTranslator()("peer.suspended.notice"),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(16.dp)
+                )
+            } else ChatInput(
                 onSendMessage = handleSendMessage,
                 onSendMedia = handleSendMedia,
                 onSendMediaWithCaption = handleSendMediaWithCaption,

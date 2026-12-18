@@ -197,8 +197,9 @@ object EthoraEvents {
             RoomMembership.userCount(current)
         )
         return current.copy(
-            title = fresh.title,
-            name = fresh.name,
+            // A blank API value never replaces a usable local label (web F16 refresh guard).
+            title = fresh.title.ifBlank { current.title },
+            name = fresh.name.ifBlank { current.name },
             description = fresh.description ?: current.description,
             picture = fresh.picture ?: current.picture,
             icon = fresh.icon ?: current.icon,

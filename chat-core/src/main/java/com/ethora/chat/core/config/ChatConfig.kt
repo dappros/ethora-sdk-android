@@ -160,7 +160,15 @@ data class ChatConfig(
     // 1:1 audio and video calls (LiveKit). Off unless enabled.
     val videoCalls: VideoCallsConfig? = null,
     // End-to-end encryption (OMEMO 2). Off by default.
-    val e2ee: E2eeConfig? = null
+    val e2ee: E2eeConfig? = null,
+    // Optional features that need backend routes (user blocking). Off by default.
+    val features: FeaturesConfig? = null,
+    // Always hides blocking, even with features.userBlock.
+    val disableUserBlock: Boolean? = null,
+    // Turns off suspended badges, the 1:1 notice and the suspended-status lookups.
+    val disableSuspendedPeers: Boolean? = null,
+    // Called once when the API reports the signed-in account as suspended or archived.
+    val onAccountBlocked: ((AccountBlockedInfo) -> Unit)? = null
 ) {
     /**
      * Builder class for creating ChatConfig instances
