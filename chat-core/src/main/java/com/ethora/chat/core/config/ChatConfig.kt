@@ -168,7 +168,13 @@ data class ChatConfig(
     // Turns off suspended badges, the 1:1 notice and the suspended-status lookups.
     val disableSuspendedPeers: Boolean? = null,
     // Called once when the API reports the signed-in account as suspended or archived.
-    val onAccountBlocked: ((AccountBlockedInfo) -> Unit)? = null
+    val onAccountBlocked: ((AccountBlockedInfo) -> Unit)? = null,
+    // Upload route: auto (secure, then legacy), secure or legacy.
+    val uploads: UploadsConfig? = null,
+    // Server-published visual config, applied live.
+    val remoteAppearance: RemoteAppearanceConfig? = null,
+    // Scheduled calls (booking). On whenever video calls are on, unless enabled = false.
+    val scheduledCalls: ScheduledCallsConfig? = null
 ) {
     /**
      * Builder class for creating ChatConfig instances

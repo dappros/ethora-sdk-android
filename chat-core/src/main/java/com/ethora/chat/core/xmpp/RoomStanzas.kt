@@ -16,6 +16,7 @@ const val MEMBERS_REFRESH_NS = "ethora:chats:members-refresh"
 const val ETHORA_EVENT_NS = "urn:ethora:events:1"
 const val ETHORA_EVENT_USER_PROFILE = "user-profile-updated"
 const val ETHORA_EVENT_CHAT_META = "chat-meta-updated"
+const val ETHORA_EVENT_CONFIG_UPDATED = "chat-component-config-updated"
 
 /** Escapes a value for use inside a single-quoted XML attribute. */
 internal fun xmlAttrEscape(value: String): String = value
@@ -63,7 +64,8 @@ data class EthoraEventHeadline(
     val type: String,
     val appId: String?,
     val xmppUsername: String?,
-    val chatName: String?
+    val chatName: String?,
+    val version: String? = null
 )
 
 object EthoraEventParser {
@@ -94,7 +96,8 @@ object EthoraEventParser {
             type = attr(tag, "type").orEmpty(),
             appId = attr(tag, "appId"),
             xmppUsername = attr(tag, "xmppUsername"),
-            chatName = attr(tag, "chatName")
+            chatName = attr(tag, "chatName"),
+            version = attr(tag, "version")
         )
     }
 

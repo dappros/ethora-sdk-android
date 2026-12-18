@@ -51,6 +51,14 @@ object EthoraEvents {
     fun handle(xml: String, ownDomain: String, appId: String): Boolean {
         val carrier = EthoraEventParser.carrier(xml) ?: return false
         val from = EthoraEventParser.from(carrier)
+        val parsed = EthoraEventParser.parse(carrier)
+        // The config event is announced by the server domain itself (no local part).
+        if (parsed?.type == com.ethora.chat.core.xmpp.ETHORA_EVENT_CONFIG_UPDATED &&
+            (EthoraEventParser.isTrustedSender(from, ownDomain) || from.equals(ownDomain, ignoreCase = true))
+        ) {
+            RemoteAppearance.onConfigUpdatedEvent(parsed.appId, parsed.version)
+            return true
+        }
         if (!EthoraEventParser.isTrustedSender(from, ownDomain)) {
             android.util.Log.d(TAG, "ignored: untrusted sender")
             return true

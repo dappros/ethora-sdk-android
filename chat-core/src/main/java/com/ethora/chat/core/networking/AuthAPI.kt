@@ -313,7 +313,12 @@ object AuthAPIHelper {
         clientEncrypted: Boolean = false
     ): FileUploadResult? {
         val encryptedFlag: RequestBody? = if (clientEncrypted) "true".toRequestBody("text/plain".toMediaType()) else null
-        if (!chatName.isNullOrBlank() && !secureUploadUnavailable) {
+        // uploads.endpoint: legacy never calls the secure route, secure never falls back (C3).
+        val endpoint = ChatStore.getConfig()?.uploads?.endpoint ?: com.ethora.chat.core.config.UploadsConfig.AUTO
+        val secureOnly = endpoint == com.ethora.chat.core.config.UploadsConfig.SECURE
+        if (endpoint != com.ethora.chat.core.config.UploadsConfig.LEGACY && !chatName.isNullOrBlank() &&
+            (secureOnly || !secureUploadUnavailable)
+        ) {
             val secureUrl = secureUploadUrl(baseUrl)
             val chatNameBody = chatName.toRequestBody("text/plain".toMediaType())
             when (val attempt = attemptUpload(file, mimeType, token, baseUrl) { api, authHeader, part ->
@@ -323,6 +328,7 @@ object AuthAPIHelper {
                 is UploadAttempt.Failed -> return null
                 is UploadAttempt.Rejected -> {
                     if (isBlockedSensitive(attempt)) throw UploadBlockedSensitiveException()
+                    if (secureOnly) return null
                     // 422 never falls back: the legacy route would bypass the content check.
                     if (attempt.code == 401 || attempt.code == 413 || attempt.code == 422) return null
                     secureUploadUnavailable = true

@@ -641,6 +641,26 @@ class XMPPWebSocketConnection(
             val stanzaType = extractAttribute(xml, "type")
             val stanzaId = extractAttribute(xml, "id") ?: ""
 
+            // Host hook for every inbound <message/>, before any routing (web onXmppEvent, C4).
+            if (xml.trimStart().startsWith("<message")) {
+                com.ethora.chat.core.store.ChatStore.getConfig()?.eventHandlers?.onXmppEvent?.let { hook ->
+                    try {
+                        val tag = Regex("<message\\b[^>]*>").find(xml)?.value.orEmpty()
+                        hook(
+                            com.ethora.chat.core.config.XmppMessageEvent(
+                                stanza = xml,
+                                from = extractAttribute(tag, "from"),
+                                to = extractAttribute(tag, "to"),
+                                id = extractAttribute(tag, "id"),
+                                type = extractAttribute(tag, "type")
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onXmppEvent threw", e)
+                    }
+                }
+            }
+
             // Async translation result (web translationUpdate.ts): consumed before the headline handlers.
             if (stanzaType == "headline" && xml.contains("<translation-update")) {
                 handleTranslationUpdate(xml)
@@ -2015,7 +2035,22 @@ class XMPPWebSocketConnection(
             targetId = messageId,
             emoji = reactions,
             firstName = currentUser?.firstName ?: "",
-            lastName = currentUser?.lastName ?: ""
+            lastName = currentUser?.lastName ?: "",
+            extraData = run {
+                val selfLocal = currentUser?.xmppUsername?.substringBefore('@') ?: currentUser?.id.orEmpty()
+                val target = com.ethora.chat.core.store.MessageStore.getMessagesForRoom(fixedRoomJid)
+                    .firstOrNull { it.id == messageId || it.xmppId == messageId || it.archiveId == messageId }
+                ReactionStanza.reactionData(
+                    fromJid = fromJid,
+                    roomJid = fixedRoomJid,
+                    photoUrl = currentUser?.profileImage,
+                    target = target,
+                    previous = target?.reaction?.get(selfLocal)?.emoji.orEmpty(),
+                    next = reactions,
+                    selfLocal = selfLocal,
+                    e2ee = E2eeRuntime.isE2eeRoom(fixedRoomJid)
+                )
+            }
         )
         sendRaw(stanza)
         Log.d(TAG, "😀 Sent reaction to $fixedRoomJid: messageId=$messageId, reactions=$reactions")

@@ -917,7 +917,10 @@ class ChatRoomViewModel(
                     mimetype = firstMime,
                     originalName = firstFile.name,
                     size = firstFile.length().toString(),
-                    caption = trimmedCaption,
+                    // Separate mode: the caption shows as its own text bubble, not on the media.
+                    caption = trimmedCaption.takeIf {
+                        ChatStore.getConfig()?.attachments?.captionMode == com.ethora.chat.core.config.AttachmentsConfig.CAPTION_INLINE
+                    },
                     attachments = if (optimisticAttachments.size > 1) optimisticAttachments else null,
                     isReply = replyToMessageId != null,
                     mainMessage = replyMainMessage(replyToMessageId)
@@ -1107,7 +1110,10 @@ class ChatRoomViewModel(
 
                 // Entries queued before the caption moved onto the media message still send it
                 // as a follow-up text (captionMessageId is set only for those).
-                val mediaCaption = if (working.captionMessageId == null) working.caption else null
+                // attachments.captionMode: inline rides on the media; separate (default) follows as text.
+                val inlineCaption = ChatStore.getConfig()?.attachments?.captionMode ==
+                    com.ethora.chat.core.config.AttachmentsConfig.CAPTION_INLINE
+                val mediaCaption = if (working.captionMessageId == null && inlineCaption) working.caption else null
                 val sealedKeys = files.mapNotNull { it.sealedKey }
                 val sealed = E2eeRuntime.isE2eeRoom(working.roomJid)
                 if (sealed && sealedKeys.size != files.size) {
@@ -1124,6 +1130,15 @@ class ChatRoomViewModel(
                     false
                 }
 
+                // Separate caption: sent once, after the media send settled, whatever the outcome.
+                val separateCaption = working.caption?.takeIf {
+                    !inlineCaption && it.isNotBlank() && working.captionMessageId == null
+                }
+                if (separateCaption != null) {
+                    PendingMediaSendQueue.update(working.id) { it.copy(caption = null) }
+                    working = working.copy(caption = null)
+                    sendMessage(separateCaption)
+                }
                 if (sent) {
                     // Dispatch any companion caption text BEFORE removing the
                     // queue entry, so that if the dispatch throws / the
