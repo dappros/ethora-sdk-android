@@ -47,5 +47,18 @@ data class MessageEditedEvent(
 data class ChatEventHandlers(
     val onMessageSent: (suspend (MessageSentEvent) -> Unit)? = null,
     val onMessageFailed: ((MessageFailedEvent) -> Unit)? = null,
-    val onMessageEdited: ((MessageEditedEvent) -> Unit)? = null
+    val onMessageEdited: ((MessageEditedEvent) -> Unit)? = null,
+    /** Every inbound `<message/>` stanza, raw, before any SDK routing (web `onXmppEvent`). */
+    val onXmppEvent: ((XmppMessageEvent) -> Unit)? = null,
+    /** The chat component config changed on the server (web `onChatComponentConfigUpdated`). */
+    val onChatComponentConfigUpdated: ((appId: String, version: String) -> Unit)? = null
+)
+
+/** Web `XmppMessageEvent`: an E2EE payload may still be encrypted. */
+data class XmppMessageEvent(
+    val stanza: String,
+    val from: String?,
+    val to: String?,
+    val id: String?,
+    val type: String?
 )

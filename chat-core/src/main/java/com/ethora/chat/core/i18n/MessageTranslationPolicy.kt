@@ -21,8 +21,24 @@ data class ResolvedMessageTranslation(
     val hasTranslation: Boolean,
     val originalText: String,
     val displayText: String,
-    val translatedText: String? = null
+    val translatedText: String? = null,
+    /** A translation is on its way ("Translating..."); never true together with [hasTranslation]. */
+    val isPending: Boolean = false,
+    /** Moment the pending state lapses (epoch ms, 0 = never); re-render then. */
+    val pendingUntil: Long = 0L
 )
+
+/** A pending translation older than this is given up on. */
+const val TRANSLATION_PENDING_MAX_AGE_MS = 180_000L
+
+private val ARCHIVE_TIMESTAMP = Regex("^\\d{13}")
+
+/** Send time of [message]: the first 13 digits of a microsecond archive id, else its date. */
+internal fun sentAtMs(message: Message): Long {
+    val archive = (message.archiveId ?: message.id).takeIf { ARCHIVE_TIMESTAMP.containsMatchIn(it) }
+    archive?.take(13)?.toLongOrNull()?.let { return it }
+    return message.date.time.takeIf { it > 0 } ?: 0L
+}
 
 private val HAS_LETTER = Regex("\\p{L}")
 
@@ -32,7 +48,8 @@ private val HAS_LETTER = Regex("\\p{L}")
  */
 fun resolveMessageTranslation(
     message: Message,
-    readerLocale: String?
+    readerLocale: String?,
+    now: Long = System.currentTimeMillis()
 ): ResolvedMessageTranslation {
     val originalText = message.body
     val trimmed = originalText.trim()
@@ -51,12 +68,16 @@ fun resolveMessageTranslation(
         null
     }
     val isReal = attached != null && attached.trim() != originalText.trim()
+    val sentAt = if (message.translationPending) message.translationPendingSince ?: sentAtMs(message) else 0L
+    val pendingUntil = if (needsTranslation && !isReal && sentAt > 0) sentAt + TRANSLATION_PENDING_MAX_AGE_MS else 0L
     return ResolvedMessageTranslation(
         needsTranslation = needsTranslation,
         hasTranslation = isReal,
         originalText = originalText,
         displayText = if (isReal) attached!! else originalText,
-        translatedText = if (isReal) attached else null
+        translatedText = if (isReal) attached else null,
+        isPending = pendingUntil > now,
+        pendingUntil = pendingUntil
     )
 }
 
@@ -114,4 +135,6 @@ fun canonicalLocale(value: String?): String? {
 
 /** The globe language picker is shown only when translation is on and the host did not hide it. */
 fun shouldShowLanguageSelector(translates: TranslationsConfig?): Boolean =
-    translates?.enabled == true && translates.showLanguageSelector != false
+    translates?.enabled == true && translates.showLanguageSelector != false &&
+        // `languages = []` from get-config: no translation server, nothing to pick (T6).
+        translates.languages?.isEmpty() != true

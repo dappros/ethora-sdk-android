@@ -51,6 +51,14 @@ object EthoraEvents {
     fun handle(xml: String, ownDomain: String, appId: String): Boolean {
         val carrier = EthoraEventParser.carrier(xml) ?: return false
         val from = EthoraEventParser.from(carrier)
+        val parsed = EthoraEventParser.parse(carrier)
+        // The config event is announced by the server domain itself (no local part).
+        if (parsed?.type == com.ethora.chat.core.xmpp.ETHORA_EVENT_CONFIG_UPDATED &&
+            (EthoraEventParser.isTrustedSender(from, ownDomain) || from.equals(ownDomain, ignoreCase = true))
+        ) {
+            RemoteAppearance.onConfigUpdatedEvent(parsed.appId, parsed.version)
+            return true
+        }
         if (!EthoraEventParser.isTrustedSender(from, ownDomain)) {
             android.util.Log.d(TAG, "ignored: untrusted sender")
             return true
@@ -197,8 +205,9 @@ object EthoraEvents {
             RoomMembership.userCount(current)
         )
         return current.copy(
-            title = fresh.title,
-            name = fresh.name,
+            // A blank API value never replaces a usable local label (web F16 refresh guard).
+            title = fresh.title.ifBlank { current.title },
+            name = fresh.name.ifBlank { current.name },
             description = fresh.description ?: current.description,
             picture = fresh.picture ?: current.picture,
             icon = fresh.icon ?: current.icon,

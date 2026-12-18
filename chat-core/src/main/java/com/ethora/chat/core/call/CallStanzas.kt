@@ -27,6 +27,19 @@ internal object CallStanzas {
     private val MESSAGE_TAG = Regex("<message\\b[^>]*>")
     private val START_TAG_ATTR = Regex("([A-Za-z_][\\w:.-]*)\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')")
     private val RAW_ID = Regex("^[0-9a-f_-]{16,}$", RegexOption.IGNORE_CASE)
+    private const val HEX24 = "[0-9a-fA-F]{24}"
+    private const val USER_ID = "${HEX24}_$HEX24(?:@[A-Za-z0-9.]+)?"
+    /** `<jidA>-<jidB>`: the internal name of a 1:1 chat (web callDisplay.ts). */
+    private val ONE_TO_ONE_ROOM = Regex("^$USER_ID(?:-$USER_ID)*$")
+    /** `<appId>_<uuid>`: the internal name of a group chat. */
+    private val GROUP_ROOM = Regex("^${HEX24}_[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+    /** True for a chat's internal name or an opaque id rather than a person's name. */
+    internal fun looksLikeRawRoomName(value: String): Boolean {
+        val text = value.trim()
+        if (text.isEmpty()) return false
+        return ONE_TO_ONE_ROOM.matches(text) || GROUP_ROOM.matches(text) || RAW_ID.matches(text)
+    }
 
     /** Terminal call-state values (web handleCallStateData). */
     val TERMINAL_STATES = setOf("ended", "declined", "cancelled", "canceled", "timeout", "rejected")
@@ -74,7 +87,9 @@ internal object CallStanzas {
             /** Caller's xmppUsername when well formed. */
             val caller: String? = null,
             /** ICE servers of the callee for `mode=p2p` (JSON `ice` attribute); empty when absent. */
-            val iceServers: List<IceServerConfig> = emptyList()
+            val iceServers: List<IceServerConfig> = emptyList(),
+            /** Server ring deadline (epoch ms); honoured only from the system account. */
+            val expiresAt: Long? = null
         ) : Signal {
             val isP2p: Boolean get() = mode == MODE_P2P
         }
@@ -98,7 +113,13 @@ internal object CallStanzas {
             /** True for the server call log (it carries a caller and/or a duration). */
             val hasLogData: Boolean,
             /** Group call flag: one member declining must not end the call for everybody. */
-            val group: Boolean = false
+            val group: Boolean = false,
+            /** Server outcome: nobody answered within the ring window. */
+            val missed: Boolean = false,
+            /** Server outcome: the callee declined. */
+            val declined: Boolean = false,
+            /** True when the stanza carries a `missed` attribute at all (even false). */
+            val hasMissedAttr: Boolean = false
         ) : Signal
 
         /** Unknown `call-*` type: swallowed so it never reaches chat. */
@@ -128,7 +149,8 @@ internal object CallStanzas {
                     livekitUrl = if (mode == MODE_LIVEKIT) normalizeLivekitUrl(attrs["livekitUrl"]) else null,
                     callerName = sanitizeCallName(attrs["callerName"]),
                     caller = sanitizeXmppUsername(attrs["caller"]),
-                    iceServers = if (mode == MODE_P2P) normalizeIceServers(attrs["ice"]) else emptyList()
+                    iceServers = if (mode == MODE_P2P) normalizeIceServers(attrs["ice"]) else emptyList(),
+                    expiresAt = attrs["expiresAt"]?.trim()?.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0 }?.toLong()
                 )
             }
             P2PSignalStanza.TYPE -> P2PSignalStanza.parse(innerMessageXml)?.let { Signal.P2p(it) } ?: Signal.Other(type)
@@ -142,15 +164,24 @@ internal object CallStanzas {
                 val declinedRelay = type == "call-state-declined"
                 val caller = attrs["callerXmppUsername"]?.trim()?.takeIf { it.isNotEmpty() }
                 val durationRaw = attrs["durationMs"]?.takeIf { it.isNotEmpty() }
+                val rawState = (attrs["state"] ?: attrs["event"]).orEmpty().trim().lowercase()
+                val missed = isTrueish(attrs["missed"]) || rawState == "missed" ||
+                    attrs["reason"]?.trim()?.lowercase() == "missed"
+                val declinedFlag = isTrueish(attrs["declined"])
                 Signal.State(
-                    state = if (declinedRelay) "declined" else (attrs["state"] ?: attrs["event"]).orEmpty().trim().lowercase(),
+                    state = if (declinedRelay) "declined" else rawState,
                     room = attrs["room"]?.trim()?.takeIf { it.isNotEmpty() },
                     callId = callId,
                     callerXmppUsername = caller,
                     durationMs = durationRaw?.toDoubleOrNull()?.toLong(),
                     kind = attrs["kind"],
-                    hasLogData = caller != null || durationRaw != null,
-                    group = isTrueish(attrs["group"])
+                    // Web callStateHasLogData: a server outcome (missed / declined with a callId) is a log too.
+                    hasLogData = caller != null || durationRaw != null ||
+                        (callId != null && (isTrueish(attrs["missed"]) || declinedFlag)),
+                    group = isTrueish(attrs["group"]),
+                    missed = missed,
+                    declined = declinedFlag,
+                    hasMissedAttr = attrs.containsKey("missed")
                 )
             }
             else -> Signal.Other(type)
@@ -168,10 +199,21 @@ internal object CallStanzas {
      * with a millisecond timestamp, and a token older than 5 s is stale.
      */
     fun isFreshCallToken(innerMessageXml: String, now: Long): Boolean {
-        val tag = STANZA_ID_TAG.find(innerMessageXml)?.value ?: return false
-        val id = attributesOf(tag, STANZA_ID_TAG)?.get("id")
-        val createdAt = extractNumericTimestamp(id) ?: return false
+        val createdAt = tokenIssuedAt(innerMessageXml) ?: return false
         return kotlin.math.abs(now - createdAt) <= MAX_CALL_TOKEN_AGE_MS
+    }
+
+    /** Millisecond timestamp the server put in `<stanza-id id>`, or null. */
+    fun tokenIssuedAt(innerMessageXml: String): Long? {
+        val tag = STANZA_ID_TAG.find(innerMessageXml)?.value ?: return null
+        return extractNumericTimestamp(attributesOf(tag, STANZA_ID_TAG)?.get("id"))
+    }
+
+    /** JWT `exp` in epoch ms, or null when absent. */
+    fun jwtExpiresAtMs(token: String?): Long? {
+        val exp = jwtPayload(token.orEmpty())?.get("exp")?.takeIf { it.isJsonPrimitive }
+            ?.let { runCatching { it.asDouble }.getOrNull() } ?: return null
+        return if (exp.isFinite() && exp > 0) (exp * 1000).toLong() else null
     }
 
     /**
@@ -218,7 +260,7 @@ internal object CallStanzas {
         if (cleaned.isEmpty()) return ""
         val capped = cleaned.codePoints().limit(MAX_CALL_NAME_LENGTH.toLong()).toArray()
             .let { String(it, 0, it.size) }.trim()
-        return if (RAW_ID.matches(capped)) "" else capped
+        return if (looksLikeRawRoomName(capped)) "" else capped
     }
 
     internal fun sanitizeXmppUsername(raw: String?): String? {

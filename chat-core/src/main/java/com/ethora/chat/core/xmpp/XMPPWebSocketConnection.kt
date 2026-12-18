@@ -2,6 +2,7 @@ package com.ethora.chat.core.xmpp
 
 import android.util.Log
 import com.ethora.chat.core.models.Message
+import com.ethora.chat.core.i18n.TranslationRequestResult
 import com.ethora.chat.core.models.MessageAttachments
 import com.ethora.chat.core.networking.DnsFallback
 import com.ethora.chat.core.models.User
@@ -640,6 +641,32 @@ class XMPPWebSocketConnection(
             val stanzaType = extractAttribute(xml, "type")
             val stanzaId = extractAttribute(xml, "id") ?: ""
 
+            // Host hook for every inbound <message/>, before any routing (web onXmppEvent, C4).
+            if (xml.trimStart().startsWith("<message")) {
+                com.ethora.chat.core.store.ChatStore.getConfig()?.eventHandlers?.onXmppEvent?.let { hook ->
+                    try {
+                        val tag = Regex("<message\\b[^>]*>").find(xml)?.value.orEmpty()
+                        hook(
+                            com.ethora.chat.core.config.XmppMessageEvent(
+                                stanza = xml,
+                                from = extractAttribute(tag, "from"),
+                                to = extractAttribute(tag, "to"),
+                                id = extractAttribute(tag, "id"),
+                                type = extractAttribute(tag, "type")
+                            )
+                        )
+                    } catch (e: Exception) {
+                        Log.w(TAG, "onXmppEvent threw", e)
+                    }
+                }
+            }
+
+            // Async translation result (web translationUpdate.ts): consumed before the headline handlers.
+            if (stanzaType == "headline" && xml.contains("<translation-update")) {
+                handleTranslationUpdate(xml)
+                return
+            }
+
             // Server push pointer (urn:ethora:events:1). Web handleStanza claims
             // it before any other routing, so it goes no further when claimed.
             if (xml.contains("<ethora-event") &&
@@ -738,6 +765,21 @@ class XMPPWebSocketConnection(
             //    Archived rows are handled in XMPPClient.parseMAMResult instead.
             if (!xml.contains("urn:xmpp:mam:2") && com.ethora.chat.core.call.CallSignaling.handleInbound(xml, transport = com.ethora.chat.core.call.CallTransport(host) { sendRaw(it) })) {
                 return
+            }
+
+            // 0b. Trust & Safety, before every other handler: a suspended-peer bounce carries our
+            //     own payload back, and a moderation notice is never a chat row.
+            if (!xml.contains("urn:xmpp:mam:2") && xml.contains(TrustSafetyXml.MODERATION_NS)) {
+                val inner = unwrapMucSubInnerMessage(xml)
+                if (stanzaType == "error" && TrustSafetyXml.isSuspendedBounce(inner)) {
+                    handleSuspendedBounce(inner)
+                    return
+                }
+                TrustSafetyXml.notice(inner)?.let { notice ->
+                    val room = extractAttribute(inner, "from")?.substringBefore('/')
+                    if (!room.isNullOrBlank()) com.ethora.chat.core.store.MessageStore.applyModerationNotice(room, notice)
+                    return
+                }
             }
 
             // 1. Message error
@@ -1006,7 +1048,8 @@ class XMPPWebSocketConnection(
                     ?: TimestampUtils.getTimestampFromUnknown(messageId).takeIf { it > 0 }
                     ?: System.currentTimeMillis()
 
-            if (!hasBody && !hasMedia && !hasData) {
+            val moderation = TrustSafetyXml.marker(xml)
+            if (!hasBody && !hasMedia && !hasData && moderation == null) {
                 Log.d(TAG, "⚠️ Skipping message: no body, media, or data, messageId=$messageId. XML: ${xml.take(500)}")
                 return
             }
@@ -1119,6 +1162,15 @@ class XMPPWebSocketConnection(
                 mainMessage = replyFields.mainMessage,
                 translations = MessageTranslationXml.parseTranslations(xml)?.takeIf { it.isNotEmpty() },
                 langSource = MessageTranslationXml.parseSource(xml),
+                translationPending = MessageTranslationXml.parseTranslations(xml) == null &&
+                    MessageTranslationXml.hasPendingMark(xml),
+                isSensitive = TrustSafetyXml.sensitiveOf(dataXml).first,
+                sensitiveCategory = TrustSafetyXml.sensitiveOf(dataXml).second,
+                moderation = moderation,
+                senderMasked = TrustSafetyXml.isMaskedSender(senderFirstName, senderLastName, fullName),
+                scheduledCall = com.ethora.chat.core.call.booking.ScheduledCallRules.parseMeta(
+                    ReactionStanza.parseAttributes(dataXml.substringBefore('>'))
+                ),
                 unencrypted = unencrypted,
                 e2eeKeys = e2eeKeys,
                 clientEncrypted = clientEncrypted
@@ -1208,6 +1260,91 @@ class XMPPWebSocketConnection(
      * Parse and handle edit message stanza
      * Matches web: onEditMessage in stanzaHandlers.ts
      */
+    /**
+     * The chat server bounced our message: the recipient is suspended (web F6). The peer is the
+     * sender of the bounce, or the other member of a private room.
+     */
+    private fun handleSuspendedBounce(xml: String) {
+        val from = extractAttribute(xml, "from").orEmpty().substringBefore('/')
+        val id = extractAttribute(xml, "id").orEmpty()
+        val room = com.ethora.chat.core.store.RoomStore.getRoomByJid(from)
+        val self = com.ethora.chat.core.store.UserStore.currentUser.value?.xmppUsername.orEmpty().substringBefore('@')
+        val peer = if (room != null) {
+            room.members.orEmpty().map { it.xmppUsername.orEmpty().substringBefore('@') }
+                .firstOrNull { it.isNotEmpty() && it != self }
+        } else {
+            from.substringBefore('@')
+        }
+        peer?.let { com.ethora.chat.core.store.SuspendedPeers.markSuspended(it) }
+        if (id.isNotEmpty()) {
+            SendWatchdog.forget(id)
+            com.ethora.chat.core.store.MessageStore.markPeerSuspended(id, room?.jid)
+        }
+        // An outgoing call to that peer ends with the notice.
+        val call = com.ethora.chat.core.call.CallStore.snapshot()
+        if (peer != null && call.phase != com.ethora.chat.core.call.CallPhase.IDLE &&
+            call.peerXmppUsername?.substringBefore('@') == peer
+        ) {
+            com.ethora.chat.core.call.CallStore.setCallError(com.ethora.chat.core.store.ChatToasts.tr("peer.suspended.notice"))
+        }
+    }
+
+    /** Web `getRoomAccess` (F17): disco#info of a room, classified. Never throws. */
+    suspend fun getRoomAccess(roomJid: String, timeoutMs: Long = 5_000L): RoomAccess {
+        if (!isAuthenticated) return RoomAccess.UNKNOWN
+        val id = "room-access-${System.currentTimeMillis()}"
+        val deferred = CompletableDeferred<RoomAccess>()
+        mamCollectors[id] = { stanza ->
+            if (!deferred.isCompleted) deferred.complete(RoomAccess.classify(stanza.type, stanza.xml.orEmpty()))
+        }
+        return try {
+            sendRaw("<iq type=\"get\" to=\"${escapeXml(roomJid)}\" id=\"$id\"><query xmlns=\"http://jabber.org/protocol/disco#info\"/></iq>")
+            kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() } ?: RoomAccess.UNKNOWN
+        } finally {
+            mamCollectors.remove(id)
+        }
+    }
+
+    /** `<translation-update>` from the bare room JID for a room we know (web T1). */
+    private fun handleTranslationUpdate(xml: String) {
+        val from = extractAttribute(xml, "from").orEmpty()
+        if (from.isEmpty() || from.contains('/')) return
+        if (com.ethora.chat.core.store.RoomStore.getRoomByJid(from) == null) return
+        val update = MessageTranslationXml.parseTranslationUpdate(xml) ?: return
+        com.ethora.chat.core.store.MessageStore.applyTranslationUpdate(from, update.ids, update.translations)
+    }
+
+    /**
+     * On-demand translation IQ (web `requestTranslation.xmpp.ts`, T3). Never throws.
+     */
+    suspend fun requestTranslation(roomJid: String, archiveId: String, lang: String, timeoutMs: Long = 30_000L): TranslationRequestResult {
+        if (!isAuthenticated) return TranslationRequestResult.Failed("not-connected")
+        val id = "translation-${System.currentTimeMillis()}-${(Math.random() * 1_000_000).toInt()}"
+        val deferred = CompletableDeferred<TranslationRequestResult>()
+        mamCollectors[id] = collector@{ stanza ->
+            val reply = stanza.xml.orEmpty()
+            val result = if (stanza.type == "error") {
+                when (val condition = MessageErrorXml.parse(reply)?.condition) {
+                    "service-unavailable", "feature-not-implemented" -> TranslationRequestResult.Unsupported
+                    else -> TranslationRequestResult.Failed(condition ?: "error")
+                }
+            } else {
+                MessageTranslationXml.parseTranslationIqResult(reply)?.let { TranslationRequestResult.Done(it) }
+                    ?: TranslationRequestResult.Failed("bad-response")
+            }
+            if (!deferred.isCompleted) deferred.complete(result)
+        }
+        return try {
+            if (!sendRaw(MessageTranslationXml.translationRequestIq(id, roomJid, archiveId, lang))) {
+                TranslationRequestResult.Failed("not-connected")
+            } else {
+                kotlinx.coroutines.withTimeoutOrNull(timeoutMs) { deferred.await() } ?: TranslationRequestResult.Failed("timeout")
+            }
+        } finally {
+            mamCollectors.remove(id)
+        }
+    }
+
     private fun parseAndHandleEditMessage(xml: String) {
         try {
             // Extract <replace> element with id and text attributes
@@ -1243,6 +1380,12 @@ class XMPPWebSocketConnection(
             // Notify delegate
             clientWrapper?.let { client ->
                 delegate?.onMessageEdited(client, roomJid, messageId, newText)
+            }
+            // The delegate's edit dropped the old translations; the relay may bring new ones (T2).
+            val translations = MessageTranslationXml.parseTranslations(xml)
+            val pending = MessageTranslationXml.hasPendingMark(xml)
+            if (translations != null || pending) {
+                com.ethora.chat.core.store.MessageStore.applyEditTranslations(roomJid, messageId, translations, pending)
             }
         } catch (e: Exception) {
             Log.e(TAG, "❌ Error parsing edit message stanza", e)
@@ -1566,7 +1709,53 @@ class XMPPWebSocketConnection(
         }
         Log.d(TAG, "📤 Sent message to $fixedRoomJid: $body (ID: $messageId)")
         Log.d(TAG, "📤 Message XML: ${message.take(500)}")
+        SendWatchdog.track(SendWatchdog.Entry(messageId, fixedRoomJid, message, System.currentTimeMillis()))
+        armSendWatchdog(messageId)
         return messageId
+    }
+
+    /** D2: every 10 s resend the same stanza until its echo, fail offline or after 60 s. */
+    private fun armSendWatchdog(messageId: String) {
+        scope.launch {
+            while (true) {
+                kotlinx.coroutines.delay(SendWatchdog.PENDING_WATCHDOG_MS)
+                val entry = SendWatchdog.entry(messageId) ?: return@launch
+                val pending = com.ethora.chat.core.store.MessageStore.isPending(entry.roomJid, messageId)
+                when (val action = SendWatchdog.decide(entry, System.currentTimeMillis(), isAuthenticated, pending)) {
+                    SendWatchdog.Action.Drop -> {
+                        SendWatchdog.forget(messageId)
+                        return@launch
+                    }
+                    SendWatchdog.Action.Extend -> SendWatchdog.update(entry.copy(extendedOffline = true))
+                    SendWatchdog.Action.Resend -> {
+                        Log.d(TAG, "Resending $messageId (no echo yet)")
+                        if (!sendRaw(entry.stanza)) {
+                            failSend(entry, "Send failed: resend rejected")
+                            return@launch
+                        }
+                    }
+                    is SendWatchdog.Action.Fail -> {
+                        failSend(entry, action.reason)
+                        return@launch
+                    }
+                }
+            }
+        }
+    }
+
+    /** Fails a send: no silent resend later, the bubble offers Retry, the host hears about it. */
+    private fun failSend(entry: SendWatchdog.Entry, reason: String) {
+        SendWatchdog.forget(entry.id)
+        if (!com.ethora.chat.core.store.MessageStore.markSendFailedIfStillPending(entry.roomJid, entry.id)) return
+        com.ethora.chat.core.store.LogStore.error(TAG, "$reason id=${entry.id} room=${entry.roomJid}", category = "xmpp-send")
+        com.ethora.chat.core.store.ChatEventDispatcher.emit(
+            com.ethora.chat.core.config.ChatEvent.MessageFailed(
+                roomJid = entry.roomJid,
+                messageType = com.ethora.chat.core.config.MessageType.TEXT,
+                error = IllegalStateException(reason),
+                metadata = mapOf("messageId" to entry.id)
+            )
+        )
     }
     
     /** Encrypted stanza for an outgoing text in an e2ee room, or null to send the plain one. */
@@ -1849,7 +2038,22 @@ class XMPPWebSocketConnection(
             targetId = messageId,
             emoji = reactions,
             firstName = currentUser?.firstName ?: "",
-            lastName = currentUser?.lastName ?: ""
+            lastName = currentUser?.lastName ?: "",
+            extraData = run {
+                val selfLocal = currentUser?.xmppUsername?.substringBefore('@') ?: currentUser?.id.orEmpty()
+                val target = com.ethora.chat.core.store.MessageStore.getMessagesForRoom(fixedRoomJid)
+                    .firstOrNull { it.id == messageId || it.xmppId == messageId || it.archiveId == messageId }
+                ReactionStanza.reactionData(
+                    fromJid = fromJid,
+                    roomJid = fixedRoomJid,
+                    photoUrl = currentUser?.profileImage,
+                    target = target,
+                    previous = target?.reaction?.get(selfLocal)?.emoji.orEmpty(),
+                    next = reactions,
+                    selfLocal = selfLocal,
+                    e2ee = E2eeRuntime.isE2eeRoom(fixedRoomJid)
+                )
+            }
         )
         sendRaw(stanza)
         Log.d(TAG, "😀 Sent reaction to $fixedRoomJid: messageId=$messageId, reactions=$reactions")
@@ -1884,32 +2088,21 @@ class XMPPWebSocketConnection(
             val type = extractAttribute(xml, "type")
             val presenceId = extractAttribute(xml, "id")
             
-            // Handle room kicked (presence type="unavailable" with status codes 110 and 321)
-            if (type == "unavailable") {
-                val hasStatus110 = xml.contains("code=\"110\"") || xml.contains("code='110'")
-                val hasStatus321 = xml.contains("code=\"321\"") || xml.contains("code='321'")
-                
-                if (hasStatus110 && hasStatus321) {
-                    val roomJid = from.split("/").firstOrNull() ?: return
-                    Log.d(TAG, "🚫 User was kicked from room: $roomJid")
-                    com.ethora.chat.core.store.RoomStore.removeRoom(roomJid)
-                    scope.launch {
-                        try {
-                            com.ethora.chat.core.store.RoomStore.setRooms(
-                                com.ethora.chat.core.networking.RoomsAPIHelper.getRooms()
-                            )
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Room list refresh after kick failed", e)
-                        }
-                    }
-                    return
-                }
+            // Forced exit (kick, ban, destroy) and a join refused while we were offline (web F11/F12).
+            RoomExitRules.forcedExitRoom(xml, from, type, resolveOccupantNick())?.let { roomJid ->
+                Log.d(TAG, "🚫 Removed from room: $roomJid")
+                com.ethora.chat.core.store.RoomRemoval.onForcedExit(roomJid)
+                return
+            }
+            RoomExitRules.joinRefusedRoom(xml, from, type)?.let { roomJid ->
+                com.ethora.chat.core.store.RoomRemoval.onJoinRefused(roomJid)
+                return
             }
             
             // Another occupant joined, left or was kicked (web onPresenceInRoom).
             // Our own echo is skipped: the membership of our own join is the REST load.
             val occupantNick = from.substringAfter('/', "")
-            if (occupantNick.isNotEmpty() && occupantNick != resolveOccupantNick()) {
+            if (occupantNick.isNotEmpty() && !occupantNick.equals(resolveOccupantNick(), ignoreCase = true)) {
                 val itemTag = Regex("<item\\b[^>]*>").find(xml)?.value
                 val roomJidOfPresence = from.substringBefore('/')
                 val roomForPresence = com.ethora.chat.core.store.RoomStore.getRoomByJid(roomJidOfPresence)
@@ -2160,6 +2353,25 @@ class XMPPWebSocketConnection(
         try {
             val from = extractAttribute(xml, "from") ?: return
             val roomJid = from.split("/").firstOrNull() ?: return
+            val id = extractAttribute(xml, "id").orEmpty()
+            val error = MessageErrorXml.parse(xml)
+            if (id.isNotEmpty() && error != null) {
+                // D1: mod_message_dedup dropped a resent copy, the server already has it.
+                if (error.condition == "conflict" &&
+                    com.ethora.chat.core.store.MessageStore.confirmDelivered(roomJid, id)
+                ) {
+                    SendWatchdog.forget(id)
+                    com.ethora.chat.core.store.LogStore.info(TAG, "message_error duplicate_confirmed id=$id room=$roomJid")
+                    return
+                }
+                // Any other rejection of a send we are waiting on fails it at once.
+                SendWatchdog.entry(id)?.let { entry ->
+                    if (error.condition != "conflict") {
+                        failSend(entry, SendWatchdog.rejectionReason(error.condition, error.text))
+                        return
+                    }
+                }
+            }
             
             // Check for "not-authorized" or "forbidden" errors
             val hasNotAuthorized = xml.contains("not-authorized") || xml.contains("not_authorized")

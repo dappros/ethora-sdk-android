@@ -35,6 +35,7 @@ object PushNotificationManager {
     fun initialize(context: Context) {
         Log.d(TAG, "🔔 Initializing PushNotificationManager")
         prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        PushInstall.init(context)
         loadSubscribedRooms()
         Log.d(TAG, "🔔 Loaded ${subscribedRooms.size} previously subscribed rooms")
 

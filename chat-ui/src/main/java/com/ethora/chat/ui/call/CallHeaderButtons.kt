@@ -35,6 +35,7 @@ fun CallHeaderButtons(
     val busy = call.phase != CallPhase.IDLE
 
     Row {
+        com.ethora.chat.ui.call.booking.ScheduleCallButton(room)
         IconButton(
             enabled = !busy,
             onClick = { CallService.placeCall(room, CallKind.VIDEO, xmppClient, videoCalls) },

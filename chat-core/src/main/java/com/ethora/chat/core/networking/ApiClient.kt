@@ -8,6 +8,7 @@ import com.ethora.chat.core.store.UserStore
 import kotlinx.coroutines.runBlocking
 import okhttp3.Authenticator
 import okhttp3.Interceptor
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -224,7 +225,33 @@ object ApiClient {
                 }
             }
 
+            // F7: once the API says the account is suspended or archived, every request but
+            // sign-in is refused locally with the same 403 body.
+            val accountBlockedInterceptor = Interceptor { chain ->
+                val request = chain.request()
+                val path = request.url.encodedPath
+                val blocked = com.ethora.chat.core.store.AccountStatus
+                if (blocked.isBlocked() && !blocked.isAllowedWhileBlocked(path)) {
+                    val info = blocked.blocked.value
+                    val body = """{"code":"${info?.code ?: "USER_SUSPENDED"}"}"""
+                    return@Interceptor Response.Builder()
+                        .request(request)
+                        .protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(403)
+                        .message("Account blocked")
+                        .body(okhttp3.ResponseBody.create("application/json".toMediaTypeOrNull(), body))
+                        .build()
+                }
+                val response = chain.proceed(request)
+                if (response.code == 403) {
+                    val peek = response.peekBody(64_000).string()
+                    blocked.onApiError(403, peek)
+                }
+                response
+            }
+
             val client = OkHttpClient.Builder()
+                .addInterceptor(accountBlockedInterceptor)
                 .addInterceptor(authInterceptor)
                 .authenticator(tokenRefreshAuthenticator)
                 .addInterceptor(apiDebugInterceptor)

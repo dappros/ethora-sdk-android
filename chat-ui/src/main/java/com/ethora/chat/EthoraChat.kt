@@ -795,7 +795,10 @@ fun Chat(
         // The pending-JID deep-link below is always live.
         val fcmToken by PushNotificationManager.fcmToken.collectAsState()
         if (config.pushNotifications?.enabled == true) {
-            LaunchedEffect(fcmToken, currentUser?.walletAddress) {
+            // The push language follows the reader: a change re-registers the same token (web 31982f65).
+            val readerChatLanguage by com.ethora.chat.core.store.ReaderLanguageStore.chatLanguage.collectAsState()
+            val pushLanguage = com.ethora.chat.core.push.PushRegistration.resolvePushLanguage(config, readerChatLanguage)
+            LaunchedEffect(fcmToken, currentUser?.walletAddress, pushLanguage) {
                 val token = fcmToken
                 if (token != null && currentUser != null) {
                     android.util.Log.d("EthoraChat", "🔔 Push: subscribing to backend (token=${token.take(10)}...)")
@@ -827,6 +830,52 @@ fun Chat(
         // Push: handle pending notification JID → open the room
         val pendingJid by PushNotificationManager.pendingNotificationJid.collectAsState()
         var selectedRoom by remember { mutableStateOf<com.ethora.chat.core.models.Room?>(null) }
+
+        // A room we were removed from (kick, destroy, offline removal) closes if it is open.
+        LaunchedEffect(Unit) {
+            com.ethora.chat.core.store.RoomRemoval.removed.collect { jid ->
+                if (selectedRoom?.jid == jid) selectedRoom = null
+            }
+        }
+
+        // Scheduled calls: rooms opened by a link or a reminder, and held links once ready.
+        val appContextForBooking = androidx.compose.ui.platform.LocalContext.current.applicationContext
+        val connectionForBooking by ConnectionStore.state.collectAsState()
+        LaunchedEffect(Unit) {
+            com.ethora.chat.core.call.booking.ScheduledCallOpener.init(appContextForBooking)
+            com.ethora.chat.core.call.booking.ScheduledCallOpener.openRoom.collect { jid ->
+                RoomStore.getRoomByJid(jid)?.let { room ->
+                    RoomStore.setCurrentRoom(room)
+                    selectedRoom = room
+                }
+            }
+        }
+        LaunchedEffect(connectionForBooking.status, currentUser?.xmppUsername) {
+            com.ethora.chat.core.call.booking.ScheduledCallOpener.tryOpenPending()
+        }
+
+        // Shared chat links (web F18): open the room in place and jump to the message.
+        LaunchedEffect(Unit) {
+            com.ethora.chat.core.store.ChatLinks.open.collect { target ->
+                val room = RoomStore.getRoomByJid(target.roomJid) ?: runCatching {
+                    // Not in the list yet: join by presence and add it from the single-room API.
+                    xmppClient?.let { client -> launch { runCatching { client.ensureRoomPresence(target.roomJid, 2_000, false, "chat_link") } } }
+                    val api = com.ethora.chat.core.networking.RoomManagementAPIHelper.getRoomByName(target.roomJid.substringBefore('@'))
+                    com.ethora.chat.core.models.createRoomFromApi(api, target.roomJid.substringAfter('@')).also { RoomStore.addRoom(it) }
+                }.getOrNull()
+                if (room != null) {
+                    RoomStore.setCurrentRoom(room)
+                    selectedRoom = room
+                    target.messageId?.let { com.ethora.chat.core.store.JumpRequestStore.request(room.jid, listOf(it)) }
+                }
+            }
+        }
+
+        // Blocked users (web F8): hydrate once per signed-in user when the feature is on.
+        val signedInUser by UserStore.currentUser.collectAsState()
+        LaunchedEffect(signedInUser?.xmppUsername, config.features) {
+            com.ethora.chat.core.store.BlockedUsers.hydrateIfNeeded()
+        }
         
         LaunchedEffect(pendingJid, rooms.size) {
             val jid = pendingJid
@@ -953,6 +1002,33 @@ fun Chat(
         // Call UI (incoming ring, outgoing ring, active session). Hosted here so a
         // call rings on any screen. Renders nothing while idle or when calls are off.
         CallOverlayHost(videoCalls = config.videoCalls, xmppClient = xmppClient)
+        com.ethora.chat.ui.call.booking.ScheduledCallPreJoinHost(xmppClient = xmppClient)
+        ChatToastHost()
+
+        // Own account suspended or archived (web F7): the notice replaces the chat, XMPP stays down.
+        val accountBlocked by com.ethora.chat.core.store.AccountStatus.blocked.collectAsState()
+        accountBlocked?.let { info ->
+            LaunchedEffect(info) { xmppClient?.disconnect() }
+            androidx.compose.material3.Surface(modifier = Modifier.fillMaxSize()) {
+                com.ethora.chat.ui.components.AccountBlockedNotice(info = info, onSignOut = null)
+            }
+        }
+    }
+}
+
+/** Shows [com.ethora.chat.core.store.ChatToasts] raised by logic without a screen of its own. */
+@Composable
+private fun ChatToastHost() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        com.ethora.chat.core.store.ChatToasts.events.collect { toast ->
+            val text = listOfNotNull(toast.title, toast.text).joinToString("\n")
+            android.widget.Toast.makeText(
+                context.applicationContext,
+                text,
+                if (toast.long) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
+            ).show()
+        }
     }
 }
 

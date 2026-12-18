@@ -98,15 +98,50 @@ object ReactionStanza {
         targetId: String,
         emoji: List<String>,
         firstName: String,
-        lastName: String
+        lastName: String,
+        /** Extra `<data>` attributes (sender, room, push hints), in order. */
+        extraData: Map<String, String> = emptyMap()
     ): String {
         val reactionXml = emoji.joinToString("") { "<reaction>${escapeXml(it)}</reaction>" }
         val escapedFrom = escapeXml(fromJid)
+        val extra = extraData.entries.joinToString("") { " ${it.key}=\"${escapeXml(it.value)}\"" }
         return "<message type=\"groupchat\" id=\"${escapeXml(stanzaId)}\" from=\"$escapedFrom\" to=\"${escapeXml(roomJid)}\">" +
             "<reactions id=\"${escapeXml(targetId)}\" from=\"$escapedFrom\" xmlns=\"$NAMESPACE\">$reactionXml</reactions>" +
-            "<data senderFirstName=\"${escapeXml(firstName)}\" senderLastName=\"${escapeXml(lastName)}\"/>" +
+            "<data senderFirstName=\"${escapeXml(firstName)}\" senderLastName=\"${escapeXml(lastName)}\"$extra/>" +
             "<store xmlns=\"urn:xmpp:hints\"/>" +
             "</message>"
+    }
+
+    const val REACTION_MESSAGE_TEXT_MAX = 120
+
+    /**
+     * Web reaction push hints (251c5cda): sender and room always; `push`, `messageAuthor`,
+     * `messageText` (120 chars, empty in E2EE rooms) and the file fields only when an emoji is
+     * being ADDED, the list is non-empty, and the target's author exists and is not me.
+     */
+    fun reactionData(
+        fromJid: String,
+        roomJid: String,
+        photoUrl: String?,
+        target: com.ethora.chat.core.models.Message?,
+        previous: List<String>,
+        next: List<String>,
+        selfLocal: String,
+        e2ee: Boolean
+    ): Map<String, String> {
+        val data = linkedMapOf("senderJID" to fromJid, "roomJid" to roomJid)
+        photoUrl?.takeIf { it.isNotBlank() }?.let { data["photoURL"] = it }
+        val author = target?.user?.let { it.xmppUsername ?: it.id }?.substringBefore('@')?.takeIf { it.isNotBlank() }
+        val adding = next.any { it !in previous }
+        if (adding && next.isNotEmpty() && author != null && author != selfLocal) {
+            data["push"] = "true"
+            data["messageAuthor"] = target.user.xmppUsername ?: author
+            data["messageText"] = if (e2ee) "" else target.body.take(REACTION_MESSAGE_TEXT_MAX)
+            data["isMediafile"] = target.isMediafile ?: "false"
+            target.mimetype?.let { data["mimetype"] = it }
+            (target.originalName ?: target.fileName)?.let { data["fileName"] = it }
+        }
+        return data
     }
 
     /** Stanza id for a reaction send, matching web `message-reaction:{ms}`. */

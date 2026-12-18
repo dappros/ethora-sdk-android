@@ -99,7 +99,9 @@ object CallSignaling {
             durationMs = signal.durationMs,
             roomJid = roomJid,
             selfXmppUsername = selfXmppUsername(),
-            now = timestamp
+            now = timestamp,
+            outcome = CallLogs.outcomeOf(signal),
+            missedAttrPresent = signal.hasMissedAttr
         )
     }
 
@@ -200,6 +202,10 @@ object CallSignaling {
         val signalCallerName = signal.callerName.takeIf { trustedSender }.orEmpty()
         val signalCaller = signal.caller.takeIf { trustedSender }
         val iceServers = signal.iceServers.takeIf { trustedSender }.orEmpty()
+        val ringExpiresAt = signal.expiresAt.takeIf { trustedSender }
+        // DPP-890: the ring window runs from when the server issued the token, not from now.
+        val tokenIssuedAt = CallStanzas.tokenIssuedAt(inner) ?: now
+        val answerUntil = CallTiming.answerUntil(ringExpiresAt, tokenIssuedAt)
 
         // The server does not put `kind` on the broadcast, so the dialer's
         // call-invite hint wins; the attribute is only a fallback.
@@ -259,6 +265,18 @@ object CallSignaling {
 
         val snap = CallStore.snapshot()
 
+        // Our own dial's token: the caller connects whatever the ring window says.
+        val isOutgoingRoomMatch = snap.direction == CallDirection.OUTGOING && (
+            snap.roomJid == roomJid ||
+                snap.roomName == incomingRoomName ||
+                snap.roomBareName == stanzaRoom
+            )
+        if (!isOutgoingRoomMatch) {
+            // Too late to answer, or a replay of a call this device already handled: never ring.
+            if (answerUntil <= now) return
+            if (HandledCalls.isHandled(callId, stanzaRoom, now)) return
+        }
+
         if (signal.isP2p) {
             ringP2p(
                 callId = callId.orEmpty(),
@@ -269,7 +287,8 @@ object CallSignaling {
                 peer = peer,
                 iceServers = iceServers,
                 transport = transport,
-                now = now
+                now = now,
+                answerUntil = answerUntil
             )
             return
         }
@@ -283,16 +302,11 @@ object CallSignaling {
             if (decision != IncomingWhileBusy.ACCEPT && decision != IncomingWhileBusy.REPLACE) return
         }
 
-        val isOutgoingRoomMatch = snap.direction == CallDirection.OUTGOING && (
-            snap.roomJid == roomJid ||
-                snap.roomName == incomingRoomName ||
-                snap.roomBareName == stanzaRoom
-            )
         if (isOutgoingRoomMatch) {
-            CallStore.setOutgoingCallToken(roomJid, token, callId, now, livekitUrl)
+            CallStore.setOutgoingCallToken(roomJid, token, callId, now, livekitUrl, ringExpiresAt)
             return
         }
-        CallStore.setIncomingCallToken(
+        val rang = CallStore.setIncomingCallToken(
             roomJid = roomJid,
             roomName = incomingRoomName,
             roomBareName = stanzaRoom,
@@ -302,8 +316,11 @@ object CallSignaling {
             peerXmppUsername = peer,
             now = now,
             livekitUrl = livekitUrl,
-            isGroup = signal.group
+            isGroup = signal.group,
+            answerUntil = answerUntil,
+            callerName = if (signal.group) signalCallerName else null
         )
+        if (rang) CallService.armIncomingRingTimer()
     }
 
     /**
@@ -327,7 +344,9 @@ object CallSignaling {
         } else if (parsed.token.isNullOrBlank()) {
             return false
         }
-        if (CallStore.snapshot().phase != CallPhase.IDLE) return false
+        val answerUntil = CallPush.answerUntil(parsed, now)
+        if (answerUntil != null && answerUntil <= now) return false
+        if (HandledCalls.isHandled(callId, stanzaRoom, now)) return false
 
         val resolvedRoom = resolveRoom(stanzaRoom)
         val allowedTypes = config.allowedRoomTypes.map { it.lowercase() }
@@ -363,7 +382,7 @@ object CallSignaling {
                 .ifEmpty { CallStanzas.sanitizeCallName(memberDisplayName(peerMember)) }
         }
 
-        CallStore.setIncomingCallToken(
+        val rang = CallStore.setIncomingCallToken(
             roomJid = roomJid,
             roomName = roomName,
             roomBareName = stanzaRoom,
@@ -373,8 +392,12 @@ object CallSignaling {
             peerXmppUsername = peer,
             now = now,
             isGroup = parsed.isGroup,
-            mode = parsed.mode
+            mode = parsed.mode,
+            answerUntil = answerUntil,
+            callerName = if (parsed.isGroup) parsed.callerName else null
         )
+        if (!rang) return false
+        CallService.armIncomingRingTimer()
         if (parsed.isP2p) CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.RINGING, callId)
         return true
     }
@@ -392,7 +415,8 @@ object CallSignaling {
         peer: String?,
         iceServers: List<IceServerConfig>,
         transport: CallTransport?,
-        now: Long
+        now: Long,
+        answerUntil: Long
     ) {
         val snap = CallStore.snapshot()
         when (
@@ -420,7 +444,7 @@ object CallSignaling {
             CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.DECLINE, callId)
             return
         }
-        CallStore.setIncomingCallToken(
+        val rang = CallStore.setIncomingCallToken(
             roomJid = roomJid,
             roomName = roomName,
             roomBareName = stanzaRoom,
@@ -430,8 +454,11 @@ object CallSignaling {
             peerXmppUsername = peer,
             now = now,
             mode = CallStanzas.MODE_P2P,
-            iceServers = iceServers
+            iceServers = iceServers,
+            answerUntil = answerUntil
         )
+        if (!rang) return
+        CallService.armIncomingRingTimer()
         CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.RINGING, callId)
     }
 
@@ -490,11 +517,22 @@ object CallSignaling {
             // previous call in the same room arriving late) must not tear the current one down.
             val callIdConflicts = !signal.callId.isNullOrBlank() &&
                 !snap.callId.isNullOrBlank() && snap.callId != signal.callId
-            val declinedInGroup = signal.state == "declined" && signal.group
-            val isTerminal = signal.state in CallStanzas.TERMINAL_STATES && !declinedInGroup
+            // A new dial has no callId until create answers: a terminal event then may belong to the previous call.
+            val awaitingOutgoingCallId = snap.direction == CallDirection.OUTGOING &&
+                snap.phase == CallPhase.REQUESTING && snap.callId.isNullOrBlank()
+            val declinedInGroup = signal.state == "declined" && signal.group && !signal.missed
+            val isTerminal = (signal.missed || signal.state in CallStanzas.TERMINAL_STATES) && !declinedInGroup
             val isServerCallLog = signal.state.isEmpty() && signal.hasLogData
-            if ((callIdMatches || (roomMatches && !callIdConflicts)) && (isTerminal || isServerCallLog)) {
-                CallStore.reset()
+            if ((callIdMatches || (roomMatches && !callIdConflicts && !awaitingOutgoingCallId)) &&
+                (isTerminal || isServerCallLog)
+            ) {
+                HandledCalls.mark(snap.callId, snap.roomBareName, now)
+                if (signal.missed && snap.direction == CallDirection.OUTGOING) {
+                    // The server published the missed outcome: keep the card up with "No answer".
+                    CallStore.setCallError(CallService.NO_ANSWER_MESSAGE)
+                } else {
+                    CallStore.reset()
+                }
             }
         }
 
@@ -506,9 +544,14 @@ object CallSignaling {
                 durationMs = signal.durationMs,
                 roomJid = roomJid,
                 selfXmppUsername = selfXmppUsername(),
-                now = now
+                now = now,
+                outcome = CallLogs.outcomeOf(signal),
+                missedAttrPresent = signal.hasMissedAttr
             )
-            MessageStore.addMessage(roomJid, log)
+            // Duplicate logs of one call: the one with an explicit server outcome wins.
+            val known = MessageStore.getMessagesForRoom(roomJid).any { it.id == log.id }
+            if (known && CallLogs.outcomeOf(signal) != null) MessageStore.updateMessage(roomJid, log)
+            else MessageStore.addMessage(roomJid, log)
         }
     }
 

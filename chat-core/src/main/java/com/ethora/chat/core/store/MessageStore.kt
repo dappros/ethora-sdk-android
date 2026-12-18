@@ -246,7 +246,8 @@ object MessageStore {
      * Matches web: bidirectional ID matching (msg.id === message.id || message.xmppId === msg.id || msg.xmppId === message.id)
      * Returns true if a pending message was matched and updated, false otherwise
      */
-    fun addMessage(roomJid: String, message: Message): Boolean {
+    fun addMessage(roomJid: String, incomingMessage: Message): Boolean {
+        val message = withBufferedTranslation(roomJid, incomingMessage)
         val currentMessages = _messages.value.toMutableMap()
         val roomMessages = currentMessages[roomJid]?.toMutableList() ?: mutableListOf()
         
@@ -389,6 +390,11 @@ object MessageStore {
                 return@launch
             }
             val index = roomMessages.indexOfFirst { it.id == messageId && it.pending == true }
+            // A text send under the resend watchdog fails there (60 s), not on this 30 s backstop.
+            if (index >= 0 && com.ethora.chat.core.xmpp.SendWatchdog.isAwaiting(messageId)) {
+                pendingTimeoutScheduled.remove(key)
+                return@launch
+            }
             if (index >= 0) {
                 // Pending didn't transition out within the timeout window — the
                 // server never echoed this message. Clear `pending` so the
@@ -564,7 +570,8 @@ object MessageStore {
         val messagesToAdd = mutableListOf<Message>()
         val pendingResolved = mutableListOf<Message>()
 
-        for (incoming in newMessages) {
+        for (rawIncoming in newMessages) {
+            val incoming = withBufferedTranslation(roomJid, rawIncoming)
             // Exact id/xmppId dedup against current list. When the existing
             // row is sendFailed (auto-retry path: the row was timed out, but
             // the auto-retry succeeded and the server echo just arrived via
@@ -789,6 +796,36 @@ object MessageStore {
      * confirmed bubble (pending=false, sendFailed=null) — in which case the
      * caller's signal arrived AFTER the server echo and must be discarded.
      */
+    /** True while the row with [messageId] (id or xmppId) is still waiting for its echo. */
+    fun isPending(roomJid: String, messageId: String): Boolean =
+        _messages.value[roomJid].orEmpty().any { (it.id == messageId || it.xmppId == messageId) && it.pending == true }
+
+    /**
+     * Server dedup answered `<conflict/>` for a resent copy (web `confirmMessageDelivered`):
+     * the server already has it, so it is delivered. Returns false when no row has that id.
+     */
+    fun confirmDelivered(roomJid: String, messageId: String): Boolean {
+        val currentMessages = _messages.value.toMutableMap()
+        val roomMessages = currentMessages[roomJid]?.toMutableList() ?: return false
+        var matched = false
+        for (i in roomMessages.indices) {
+            val m = roomMessages[i]
+            if (m.id != messageId && m.xmppId != messageId) continue
+            matched = true
+            if (m.pending == true || m.sendFailed == true) {
+                roomMessages[i] = m.copy(pending = false, sendFailed = false)
+                persistMessage(roomJid, roomMessages[i])
+            }
+        }
+        if (!matched) return false
+        val sorted = withDelimiter(roomJid, roomMessages.filterNot { it.id == "delimiter-new" }.sortedForUi())
+        currentMessages[roomJid] = sorted
+        _messages.value = currentMessages
+        updateRoomLastMessage(roomJid, sorted)
+        com.ethora.chat.core.store.RoomStore.updatePendingCount(roomJid, sorted)
+        return true
+    }
+
     fun markSendFailedIfStillPending(roomJid: String, messageId: String): Boolean {
         val currentMessages = _messages.value.toMutableMap()
         val roomMessages = currentMessages[roomJid]?.toMutableList() ?: return false
@@ -877,6 +914,9 @@ object MessageStore {
         // Reset the pending-timeout dedup set so a fresh login can re-arm
         // timers cleanly even if the previous session left stale entries.
         pendingTimeoutScheduled.clear()
+        com.ethora.chat.core.xmpp.SendWatchdog.clear()
+        bufferedTranslations.clear()
+        com.ethora.chat.core.i18n.OnDemandTranslation.reset()
         // Clear persistence (background)
         persistenceScope.launch {
             messageCache?.clearAllMessages()
@@ -913,7 +953,14 @@ object MessageStore {
         val index = roomMessages.indexOfFirst { it.id == messageId }
         if (index >= 0) {
             val originalMessage = roomMessages[index]
-            val updatedMessage = originalMessage.copy(body = newText, isEdited = true)
+            // Old translations belong to the old text (web editRoomMessage); the relay brings new ones.
+            val updatedMessage = originalMessage.copy(
+                body = newText,
+                isEdited = true,
+                translations = null,
+                translationPending = false,
+                translationPendingSince = null
+            )
             roomMessages[index] = updatedMessage
             val sorted = withDelimiter(roomJid, roomMessages.filterNot { it.id == "delimiter-new" }.sortedForUi())
             currentMessages[roomJid] = sorted
@@ -929,6 +976,143 @@ object MessageStore {
         }
     }
     
+    /**
+     * The edit relay carried new translations (sync server) or a pending mark (async server).
+     * Applied after [editMessage], which already dropped the old ones.
+     */
+    fun applyEditTranslations(
+        roomJid: String,
+        messageId: String,
+        translations: Map<String, com.ethora.chat.core.models.MessageTranslation>?,
+        pending: Boolean,
+        now: Long = System.currentTimeMillis()
+    ) {
+        mapRoomMessages(roomJid, { it.id == messageId || it.xmppId == messageId }) {
+            it.copy(
+                translations = translations,
+                translationPending = translations == null && pending,
+                translationPendingSince = if (translations == null && pending) now else null
+            )
+        }
+    }
+
+    /**
+     * `<translation-update>` or an on-demand answer (web `applyTranslationUpdate`): sets the
+     * translations on every copy whose id or xmppId is in [ids] and always clears the pending
+     * mark. An update for a message not loaded yet is kept for a while (RN `pendingTranslations`).
+     */
+    fun applyTranslationUpdate(
+        roomJid: String,
+        ids: List<String>,
+        translations: Map<String, com.ethora.chat.core.models.MessageTranslation>?,
+        now: Long = System.currentTimeMillis()
+    ) {
+        if (ids.isEmpty()) return
+        val matched = mapRoomMessages(roomJid, { it.id in ids || it.xmppId in ids }) {
+            it.copy(
+                translations = translations ?: it.translations,
+                translationPending = false,
+                translationPendingSince = null
+            )
+        }
+        if (matched || translations == null) return
+        val buffer = bufferedTranslations.getOrPut(roomJid) { java.util.concurrent.ConcurrentHashMap() }
+        buffer.entries.removeIf { now - it.value.second > PENDING_TRANSLATION_TTL_MS }
+        for (id in ids) {
+            if (buffer.size >= PENDING_TRANSLATIONS_PER_ROOM) break
+            buffer[id] = translations to now
+        }
+    }
+
+    /** On-demand request queued: the bubble shows "Translating..." (web `markTranslationRequested`). */
+    fun markTranslationRequested(roomJid: String, messageId: String, now: Long = System.currentTimeMillis()) {
+        mapRoomMessages(roomJid, { it.id == messageId || it.xmppId == messageId }) {
+            it.copy(translationPending = true, translationPendingSince = now)
+        }
+    }
+
+    /**
+     * Live moderation notice (web `applyModerationNotice`, F4). Targets by stanza-id/origin-id,
+     * else every message of the sender `user`. Never a chat row, never unread.
+     */
+    fun applyModerationNotice(roomJid: String, notice: com.ethora.chat.core.xmpp.TrustSafetyXml.Notice) {
+        val ids = listOfNotNull(notice.stanzaId, notice.originId)
+        val user = notice.user?.lowercase()
+        val match: (Message) -> Boolean = { m ->
+            if (ids.isNotEmpty()) m.id in ids || m.xmppId in ids || m.archiveId in ids
+            else user != null && senderLocal(m) == user
+        }
+        val moderation = com.ethora.chat.core.models.Moderation(notice.action, notice.category, notice.by)
+        val masked = notice.maskName || notice.action == com.ethora.chat.core.models.Moderation.MASKED
+        mapRoomMessages(roomJid, match) { m ->
+            val base = if (masked) m.copy(senderMasked = true) else m
+            when (notice.action) {
+                com.ethora.chat.core.models.Moderation.RESTORE -> base.copy(
+                    moderation = base.moderation?.takeUnless { it.action == com.ethora.chat.core.models.Moderation.BLUR },
+                    senderMasked = false
+                )
+                com.ethora.chat.core.models.Moderation.DELETED -> base.copy(
+                    isDeleted = true, body = "", isMediafile = null, location = null, locationPreview = null,
+                    mimetype = null, fileName = null, attachments = null, reaction = null, moderation = moderation
+                )
+                com.ethora.chat.core.models.Moderation.HIDDEN -> base.copy(
+                    body = "", isMediafile = null, location = null, locationPreview = null, mimetype = null,
+                    fileName = null, originalName = null, attachments = null, caption = null, translations = null,
+                    isSensitive = false, moderation = moderation
+                )
+                com.ethora.chat.core.models.Moderation.BLUR -> base.copy(moderation = moderation)
+                else -> base
+            }
+        }
+        _messages.value[roomJid]?.let { updateRoomLastMessage(roomJid, it) }
+    }
+
+    private fun senderLocal(m: Message): String =
+        (m.user.xmppUsername ?: m.user.id).substringBefore('@').substringAfterLast('/').lowercase()
+
+    /** A send bounced because the recipient is suspended: failed for good, no Retry (F6). */
+    fun markPeerSuspended(messageId: String, roomJid: String?) {
+        val rooms = roomJid?.let { listOf(it) } ?: _messages.value.keys.toList()
+        for (room in rooms) {
+            mapRoomMessages(room, { it.id == messageId || it.xmppId == messageId }) {
+                it.copy(pending = false, sendFailed = true, failedReason = Message.FAILED_PEER_SUSPENDED)
+            }
+        }
+    }
+
+    /** A translation that arrived before its message: attach it on insert. */
+    private fun withBufferedTranslation(roomJid: String, message: Message): Message {
+        val buffer = bufferedTranslations[roomJid] ?: return message
+        if (buffer.isEmpty()) return message
+        val hit = listOfNotNull(message.id, message.xmppId).firstNotNullOfOrNull { buffer.remove(it) } ?: return message
+        if (System.currentTimeMillis() - hit.second > PENDING_TRANSLATION_TTL_MS) return message
+        return message.copy(translations = hit.first, translationPending = false, translationPendingSince = null)
+    }
+
+    private const val PENDING_TRANSLATION_TTL_MS = 300_000L
+    private const val PENDING_TRANSLATIONS_PER_ROOM = 200
+    private val bufferedTranslations =
+        java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.ConcurrentHashMap<String, Pair<Map<String, com.ethora.chat.core.models.MessageTranslation>, Long>>>()
+
+    /** Rewrites the matching rows of a room in place. Returns true when any row matched. */
+    private fun mapRoomMessages(roomJid: String, match: (Message) -> Boolean, transform: (Message) -> Message): Boolean {
+        val currentMessages = _messages.value.toMutableMap()
+        val roomMessages = currentMessages[roomJid] ?: return false
+        var matched = false
+        val updated = roomMessages.map { m ->
+            if (m.id != "delimiter-new" && match(m)) {
+                matched = true
+                transform(m)
+            } else {
+                m
+            }
+        }
+        if (!matched) return false
+        currentMessages[roomJid] = updated
+        _messages.value = currentMessages
+        return true
+    }
+
     /**
      * XEP-0184 delivery receipt from [fromXmppUsername] for [messageId].
      * Matches web setReceivedReceipt. Session-only: receivedBy is not persisted.

@@ -347,7 +347,7 @@ fun ReportRoomDialog(
                             val ok = try {
                                 RoomManagementAPIHelper.reportRoom(
                                     chatName = room.jid.substringBefore("@"),
-                                    category = chosen.id,
+                                    category = chosen.api,
                                     text = RoomManagementLogic.reportText(chosen, text)
                                 )
                                 true

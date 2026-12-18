@@ -227,6 +227,11 @@ object UserStore {
      * Clear user data
      */
     fun clear() {
+        // Trust & Safety and blocking state belong to the session (web resets them on logout).
+        TrustSafetyStore.reset()
+        SuspendedPeers.reset()
+        BlockedUsers.reset()
+        AccountStatus.reset()
         _currentUser.value = null
         _token.value = null
         _refreshToken.value = null

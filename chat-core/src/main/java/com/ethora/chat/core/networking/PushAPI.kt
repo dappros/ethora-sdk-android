@@ -15,7 +15,11 @@ import retrofit2.http.Url
 data class PushSubscriptionPayload(
     val registrationToken: String,
     val deviceType: String = "android",
-    val tokenType: String? = null
+    val tokenType: String? = null,
+    /** Reader language (BCP-47) so the server writes pushes in it; null fields are not sent. */
+    val language: String? = null,
+    /** Install id: the server keeps one token per install. */
+    val deviceId: String? = null
 )
 
 /** Body for `DELETE push/subscription/{appId}`. */

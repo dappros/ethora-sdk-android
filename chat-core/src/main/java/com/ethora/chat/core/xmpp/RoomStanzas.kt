@@ -16,6 +16,7 @@ const val MEMBERS_REFRESH_NS = "ethora:chats:members-refresh"
 const val ETHORA_EVENT_NS = "urn:ethora:events:1"
 const val ETHORA_EVENT_USER_PROFILE = "user-profile-updated"
 const val ETHORA_EVENT_CHAT_META = "chat-meta-updated"
+const val ETHORA_EVENT_CONFIG_UPDATED = "chat-component-config-updated"
 
 /** Escapes a value for use inside a single-quoted XML attribute. */
 internal fun xmlAttrEscape(value: String): String = value
@@ -63,7 +64,8 @@ data class EthoraEventHeadline(
     val type: String,
     val appId: String?,
     val xmppUsername: String?,
-    val chatName: String?
+    val chatName: String?,
+    val version: String? = null
 )
 
 object EthoraEventParser {
@@ -94,7 +96,8 @@ object EthoraEventParser {
             type = attr(tag, "type").orEmpty(),
             appId = attr(tag, "appId"),
             xmppUsername = attr(tag, "xmppUsername"),
-            chatName = attr(tag, "chatName")
+            chatName = attr(tag, "chatName"),
+            version = attr(tag, "version")
         )
     }
 
@@ -134,4 +137,65 @@ object EthoraEventParser {
         Regex("\\b${Regex.escape(name)}=[\"']([^\"']*)[\"']").find(tag)
             ?.groupValues?.get(1)
             ?.let { decodeXmlEntities(it) }
+}
+
+/**
+ * Forced exit from a MUC (web `onRoomKicked`): the room is gone for us when it was destroyed,
+ * or when our own presence says our affiliation was removed (`none` + 321, or `outcast`).
+ * Another occupant leaving never counts. Pure so the rule is unit-tested.
+ */
+object RoomExitRules {
+    private val MUC_USER_X = Regex("<x\\b[^>]*xmlns=['\"]http://jabber\\.org/protocol/muc#user['\"][^>]*(?:/>|>(.*?)</x>)", RegexOption.DOT_MATCHES_ALL)
+    private val STATUS_CODE = Regex("<status\\b[^>]*code=['\"](\\d+)['\"]")
+    private val ITEM_AFFILIATION = Regex("<item\\b[^>]*affiliation=['\"]([^'\"]+)['\"]")
+    private val FORBIDDEN = Regex("<forbidden\\b")
+
+    /** Returns the bare room JID we were removed from, or null when the presence is not a forced exit. */
+    fun forcedExitRoom(presenceXml: String, from: String, type: String?, ownLocal: String): String? {
+        if (type != "unavailable") return null
+        val bare = from.substringBefore('/')
+        val nick = from.substringAfter('/', "")
+        if (nick.isEmpty() || !bare.contains('@')) return null
+        val x = MUC_USER_X.find(presenceXml) ?: return null
+        val inner = x.groupValues.getOrElse(1) { "" }
+        val codes = STATUS_CODE.findAll(inner).map { it.groupValues[1] }.toSet()
+        val own = "110" in codes || (ownLocal.isNotEmpty() && nick.equals(ownLocal, ignoreCase = true))
+        val affiliationChanged = "321" in codes
+        val destroyed = inner.contains("<destroy")
+        val affiliation = ITEM_AFFILIATION.find(inner)?.groupValues?.get(1)?.lowercase()
+        val removed = (affiliation == "none" && affiliationChanged) || affiliation == "outcast"
+        return if (destroyed || (own && (affiliationChanged || removed))) bare else null
+    }
+
+    /** A join refused with `forbidden` (web roomJoinRefused): we may have been removed while offline. */
+    fun joinRefusedRoom(presenceXml: String, from: String, type: String?): String? {
+        if (type != "error") return null
+        val bare = from.substringBefore('/')
+        if (!bare.contains('@')) return null
+        val error = presenceXml.substringAfter("<error", "")
+        return if (error.isNotEmpty() && FORBIDDEN.containsMatchIn(error)) bare else null
+    }
+}
+
+/** Who may enter a room, from its disco#info (web `RoomAccess`). */
+enum class RoomAccess {
+    OPEN, MEMBERS_ONLY, NOT_FOUND, UNKNOWN;
+
+    companion object {
+        /** Features `muc_membersonly` / `muc_open`; errors item-not-found, forbidden, registration-required. */
+        fun classify(type: String?, xml: String): RoomAccess {
+            if (type == "error") {
+                return when (MessageErrorXml.parse(xml)?.condition) {
+                    "item-not-found" -> NOT_FOUND
+                    "forbidden", "registration-required" -> MEMBERS_ONLY
+                    else -> UNKNOWN
+                }
+            }
+            return when {
+                Regex("var=['\"]muc_membersonly['\"]").containsMatchIn(xml) -> MEMBERS_ONLY
+                Regex("var=['\"]muc_open['\"]").containsMatchIn(xml) -> OPEN
+                else -> UNKNOWN
+            }
+        }
+    }
 }

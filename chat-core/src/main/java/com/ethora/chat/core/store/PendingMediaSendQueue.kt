@@ -38,7 +38,9 @@ data class PendingMediaUploadPayload(
     val userId: String? = null,
     val duration: String? = null,
     val waveForm: String? = null,
-    val attachmentId: String? = null
+    val attachmentId: String? = null,
+    val sensitive: Boolean = false,
+    val sensitiveCategory: String? = null
 ) {
     fun toFileUploadResult(): FileUploadResult = FileUploadResult(
         filename = filename,
@@ -55,7 +57,9 @@ data class PendingMediaUploadPayload(
         userId = userId,
         duration = duration,
         waveForm = waveForm,
-        attachmentId = attachmentId
+        attachmentId = attachmentId,
+        sensitive = sensitive,
+        sensitiveCategory = sensitiveCategory
     )
 
     companion object {
@@ -74,7 +78,9 @@ data class PendingMediaUploadPayload(
             userId = result.userId,
             duration = result.duration,
             waveForm = result.waveForm,
-            attachmentId = result.attachmentId
+            attachmentId = result.attachmentId,
+            sensitive = result.sensitive,
+            sensitiveCategory = result.sensitiveCategory
         )
     }
 }

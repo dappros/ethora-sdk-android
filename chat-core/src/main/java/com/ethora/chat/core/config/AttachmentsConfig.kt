@@ -10,7 +10,12 @@ import com.ethora.chat.core.models.MessageAttachments
  */
 data class AttachmentsConfig(
     val maxFiles: Int = MessageAttachments.MAX_PER_MESSAGE,
-    val maxFileSizeMb: Double? = null
+    val maxFileSizeMb: Double? = null,
+    /**
+     * Web `captionMode`: `separate` (default) sends the media without a caption and the caption
+     * as its own text message after the media send settles; `inline` puts it on the media.
+     */
+    val captionMode: String = CAPTION_SEPARATE
 ) {
     val effectiveMaxFiles: Int
         get() = maxFiles.coerceIn(1, MessageAttachments.MAX_PER_MESSAGE)
@@ -20,6 +25,8 @@ data class AttachmentsConfig(
 
     companion object {
         const val DEFAULT_MAX_FILE_MB = 50.0
+        const val CAPTION_SEPARATE = "separate"
+        const val CAPTION_INLINE = "inline"
         private const val BYTES_PER_MB = 1024.0 * 1024.0
     }
 }

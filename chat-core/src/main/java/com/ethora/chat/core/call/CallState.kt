@@ -59,7 +59,13 @@ data class CallState(
     val error: String? = null,
     val startedAt: Long? = null,
     /** Set once the call connects; used for the local "call ended" log duration. */
-    val connectedAt: Long? = null
+    val connectedAt: Long? = null,
+    /** Server ring deadline (epoch ms) for an outgoing call, from the create response or call-token. */
+    val ringExpiresAt: Long? = null,
+    /** Incoming: Answer is offered until this moment (epoch ms). */
+    val answerUntil: Long? = null,
+    /** Incoming group call: who is calling (the room is [roomName]). */
+    val callerName: String? = null
 ) {
     val isP2p: Boolean get() = mode == CallStanzas.MODE_P2P
 }
@@ -129,8 +135,24 @@ object CallStore {
         livekitUrl: String? = null,
         isGroup: Boolean = false,
         mode: String = CallStanzas.MODE_LIVEKIT,
-        iceServers: List<IceServerConfig> = emptyList()
-    ) {
+        iceServers: List<IceServerConfig> = emptyList(),
+        answerUntil: Long? = null,
+        callerName: String? = null
+    ): Boolean {
+        val tokenExpiresAt = CallStanzas.jwtExpiresAtMs(token)
+        val deadline = minOf(
+            answerUntil ?: (now + CallTiming.CALL_RING_TIMEOUT_MS - CallTiming.CALL_ANSWER_BUFFER_MS),
+            tokenExpiresAt?.let { it - CallTiming.CALL_ANSWER_BUFFER_MS } ?: Long.MAX_VALUE
+        )
+        val current = _state.value
+        if (CallTiming.shouldIgnoreIncomingToken(current, roomJid, callId)) {
+            // A duplicate may carry a server deadline the first delivery lacked: only ever lower it.
+            if (current.phase == CallPhase.RINGING_INCOMING && current.callId != null && current.callId == callId) {
+                _state.value = current.copy(answerUntil = minOf(current.answerUntil ?: Long.MAX_VALUE, deadline))
+            }
+            return false
+        }
+        if (deadline <= now) return false
         _state.value = CallState(
             phase = CallPhase.RINGING_INCOMING,
             direction = CallDirection.INCOMING,
@@ -146,8 +168,11 @@ object CallStore {
             isGroup = isGroup,
             mode = mode,
             iceServers = iceServers,
-            startedAt = now
+            startedAt = now,
+            answerUntil = deadline,
+            callerName = callerName?.let { CallStanzas.sanitizeCallName(it) }?.takeIf { it.isNotEmpty() }
         )
+        return true
     }
 
     /**
@@ -161,7 +186,8 @@ object CallStore {
         mode: String,
         group: Boolean,
         livekitUrl: String?,
-        iceServers: List<IceServerConfig>
+        iceServers: List<IceServerConfig>,
+        ringExpiresAt: Long? = null
     ): Boolean {
         val current = _state.value
         if (current.phase == CallPhase.IDLE ||
@@ -175,7 +201,8 @@ object CallStore {
             mode = mode,
             isGroup = group,
             livekitUrl = livekitUrl?.takeIf { it.isNotBlank() } ?: current.livekitUrl,
-            iceServers = iceServers
+            iceServers = iceServers,
+            ringExpiresAt = if (current.phase != CallPhase.ERROR) ringExpiresAt ?: current.ringExpiresAt else current.ringExpiresAt
         )
         return true
     }
@@ -189,7 +216,8 @@ object CallStore {
         token: String,
         callId: String?,
         now: Long = System.currentTimeMillis(),
-        livekitUrl: String? = null
+        livekitUrl: String? = null,
+        ringExpiresAt: Long? = null
     ): Boolean {
         val current = _state.value
         if (current.direction != CallDirection.OUTGOING) return false
@@ -202,14 +230,21 @@ object CallStore {
             livekitUrl = livekitUrl?.takeIf { it.isNotBlank() } ?: current.livekitUrl,
             callId = callId?.takeIf { it.isNotBlank() } ?: current.callId,
             error = null,
-            startedAt = current.startedAt ?: now
+            startedAt = current.startedAt ?: now,
+            ringExpiresAt = ringExpiresAt ?: current.ringExpiresAt
         )
         return true
     }
 
+    /**
+     * Only a ringing call inside its answer window can be accepted: a second accept (a
+     * repeated notification action) must not drop a live session back to connecting.
+     */
     fun acceptIncomingCall(now: Long = System.currentTimeMillis()) {
         val current = _state.value
         if (current.direction != CallDirection.INCOMING) return
+        if (current.phase != CallPhase.RINGING_INCOMING) return
+        if (current.answerUntil != null && now >= current.answerUntil) return
         _state.value = current.copy(
             phase = CallPhase.CONNECTING,
             error = null,

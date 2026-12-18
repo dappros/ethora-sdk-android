@@ -48,6 +48,11 @@ class XMPPClient(
     private val resolvedSettings: XMPPSettings = settings
         ?: throw IllegalArgumentException("ChatConfig.xmppSettings is required")
 
+    init {
+        // The latest client answers on-demand translation requests for the session.
+        com.ethora.chat.core.i18n.OnDemandTranslation.requester = { room, id, lang -> requestTranslation(room, id, lang) }
+    }
+
     private enum class HistoryPriority(val weight: Int) {
         ACTIVE(3),
         SEND_ACK(2),
@@ -1143,9 +1148,12 @@ class XMPPClient(
             // dropping archived messages with body attributes, which is
             // what made "some messages omitted" in single-chat history.
             val body = extractBody(messageXml).orEmpty()
+            // A moderated message keeps its place without a body; a bodiless notice is not a row.
+            val moderation = TrustSafetyXml.marker(messageXml)
+                ?.takeIf { TrustSafetyXml.notice(messageXml) == null }
 
             // Skip if no body (might be presence or other non-chat message)
-            if (body.isBlank()) {
+            if (body.isBlank() && moderation == null) {
                 Log.d(TAG, "  Skipping message with no body")
                 return emptyList()
             }
@@ -1277,6 +1285,13 @@ class XMPPClient(
                 mainMessage = replyFields.mainMessage,
                 translations = MessageTranslationXml.parseTranslations(messageXml)?.takeIf { it.isNotEmpty() },
                 langSource = MessageTranslationXml.parseSource(messageXml),
+                isSensitive = TrustSafetyXml.sensitiveOf(dataXml).first,
+                sensitiveCategory = TrustSafetyXml.sensitiveOf(dataXml).second,
+                moderation = moderation,
+                senderMasked = TrustSafetyXml.isMaskedSender(senderFirstName, senderLastName, fullName),
+                scheduledCall = com.ethora.chat.core.call.booking.ScheduledCallRules.parseMeta(
+                    ReactionStanza.parseAttributes(dataXml.substringBefore('>'))
+                ),
                 unencrypted = unencryptedFlag,
                 e2eeKeys = e2eeKeysAttr,
                 clientEncrypted = clientEncryptedAttr
@@ -1311,6 +1326,11 @@ class XMPPClient(
      * Leave a room
      */
     suspend fun leaveRoom(roomJID: String): Boolean {
+        // A configured default room is left only when the host marked it removable (web F10).
+        if (!com.ethora.chat.core.store.RoomManagementLogic.canLeaveRoom(
+                roomJID, com.ethora.chat.core.store.ChatStore.getConfig()?.defaultRooms
+            )
+        ) return false
         return try {
             if (useWebSocket) {
                 webSocketConnection?.sendLeavePresence(roomJID)
@@ -1578,6 +1598,15 @@ class XMPPClient(
      * XMPP host, used to address a peer as `localpart@host` for call signals.
      */
     fun xmppHost(): String = host
+
+    /** Room access check by disco#info (web `getRoomAccess`). Never throws. */
+    suspend fun getRoomAccess(roomJid: String, timeoutMs: Long = 5_000L): RoomAccess =
+        webSocketConnection?.takeIf { useWebSocket }?.getRoomAccess(roomJid, timeoutMs) ?: RoomAccess.UNKNOWN
+
+    /** On-demand translation of an archived message (web `requestTranslationStanza`). Never throws. */
+    suspend fun requestTranslation(roomJid: String, archiveId: String, lang: String): com.ethora.chat.core.i18n.TranslationRequestResult =
+        webSocketConnection?.takeIf { useWebSocket }?.requestTranslation(roomJid, archiveId, lang)
+            ?: com.ethora.chat.core.i18n.TranslationRequestResult.Failed("not-connected")
 
     /**
      * Sends one call-signalling stanza (see [com.ethora.chat.core.call.CallService]).
@@ -1848,7 +1877,8 @@ class XMPPClient(
             while (status == ConnectionStatus.ONLINE && connection?.isConnected == true) {
                 delay(pingIntervalMs)
                 try {
-                    if (!pingInFlight && connection != null) {
+                    // D3: sends still awaiting their echo mean a busy server, not a dead stream.
+                    if (!pingInFlight && connection != null && !SendWatchdog.hasAwaiting()) {
                         pingInFlight = true
                         val pingManager = PingManager.getInstanceFor(connection)
                         if (pingManager != null) {

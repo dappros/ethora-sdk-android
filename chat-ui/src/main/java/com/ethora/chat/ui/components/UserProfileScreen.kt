@@ -16,6 +16,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.ethora.chat.core.config.AppConfig
+import com.ethora.chat.core.config.isUserBlockEnabled
 import com.ethora.chat.core.store.ChatStore
 import com.ethora.chat.core.models.Room
 import com.ethora.chat.core.models.RoomType
@@ -78,6 +79,13 @@ fun UserProfileScreen(
             )
             
             // User name
+            val t = com.ethora.chat.ui.i18n.rememberChatTranslator()
+            val suspendedPeers by com.ethora.chat.core.store.SuspendedPeers.suspended.collectAsState()
+            val peerName = (user.xmppUsername ?: user.id).substringBefore('@')
+            val suspended = peerName in suspendedPeers
+            androidx.compose.runtime.LaunchedEffect(peerName) {
+                com.ethora.chat.core.store.SuspendedPeers.watch(listOf(peerName))
+            }
             Text(
                 text = user.fullName,
                 style = MaterialTheme.typography.headlineSmall.copy(
@@ -85,6 +93,7 @@ fun UserProfileScreen(
                 ),
                 color = MaterialTheme.colorScheme.onSurface
             )
+            if (suspended) SuspendedBadge()
             
             // About section
             Card(
@@ -117,8 +126,25 @@ fun UserProfileScreen(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                // Message button - create 1v1 chat
-                Button(
+                // Block (web F8): only with the feature on and never for ourselves.
+                val config by ChatStore.config.collectAsState()
+                val self = UserStore.currentUser.value?.xmppUsername.orEmpty().substringBefore('@')
+                var confirmBlock by remember { mutableStateOf(false) }
+                if (config.isUserBlockEnabled() && peerName.isNotEmpty() && peerName != self) {
+                    OutlinedButton(onClick = { confirmBlock = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(t("action.block"), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                if (confirmBlock) {
+                    BlockUserDialog(
+                        peer = user.xmppUsername ?: user.id,
+                        displayName = user.fullName,
+                        onDismiss = { confirmBlock = false },
+                        onBlocked = { onBack() }
+                    )
+                }
+                // Message button - create 1v1 chat; a suspended account cannot be messaged.
+                if (!suspended) Button(
                     onClick = {
                         coroutineScope.launch {
                             isLoading = true

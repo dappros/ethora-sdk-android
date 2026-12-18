@@ -91,7 +91,8 @@ object PushRegistration {
         tokenType: String? = detectTokenType(registrationToken),
         config: PushNotificationsConfig? = ChatStore.getConfig()?.pushNotifications,
         appId: String = ChatStore.getEffectiveAppId(),
-        baseUrl: String = ChatStore.getEffectiveBaseUrl()
+        baseUrl: String = ChatStore.getEffectiveBaseUrl(),
+        language: String? = resolvePushLanguage(ChatStore.getConfig(), com.ethora.chat.core.store.ReaderLanguageStore.chatLanguage.value)
     ): Boolean {
         if (registrationToken.isBlank()) return false
         if (tokenType == TOKEN_TYPE_EXPO) {
@@ -112,32 +113,79 @@ object PushRegistration {
 
         // RN parity: the path appId comes from the authenticated user first, then config.
         val pathAppId = user.appId?.takeIf { it.isNotBlank() } ?: appId
-        // Web and RN send the raw session token (no Bearer prefix).
-        val first = transport.subscribe(
-            baseUrl,
-            pathAppId,
-            PushSubscriptionPayload(registrationToken, DEVICE_TYPE_ANDROID, tokenType),
-            userToken
+        var payload = PushSubscriptionPayload(
+            registrationToken = registrationToken,
+            deviceType = DEVICE_TYPE_ANDROID,
+            tokenType = tokenType,
+            language = language,
+            deviceId = if (baseUrl in deviceIdRefused) null else PushInstall.deviceId()
         )
-        if (first.ok) return true
-
-        // The backend sometimes refuses an explicit tokenType with 422 "not allowed";
-        // RN retries once with the registration token only.
-        val refusedType = tokenType == TOKEN_TYPE_APNS || tokenType == TOKEN_TYPE_FCM
-        if (first.code == 422 && refusedType && first.body?.contains("not allowed", ignoreCase = true) == true) {
-            val retry = transport.subscribe(
-                baseUrl,
-                pathAppId,
-                PushSubscriptionPayload(registrationToken, DEVICE_TYPE_ANDROID, null),
-                userToken
-            )
-            if (retry.ok) return true
-            Log.e(TAG, "Push subscribe retry without tokenType failed: ${retry.code} ${retry.body}")
-            return false
+        // Web and RN send the raw session token (no Bearer prefix). A server that predates a
+        // field answers 422 naming it: drop that field and try again (at most once per field).
+        repeat(4) {
+            val result = transport.subscribe(baseUrl, pathAppId, payload, userToken)
+            if (result.ok) {
+                releaseStaleTokens(
+                    PushInstall.Registration(registrationToken, tokenType, pathAppId, user.xmppUsername.orEmpty(), baseUrl),
+                    userToken
+                )
+                return true
+            }
+            val next = retryPayload(payload, result) ?: run {
+                Log.e(TAG, "Push subscribe failed: ${result.code} ${result.body}")
+                return false
+            }
+            if (payload.deviceId != null && next.deviceId == null) deviceIdRefused.add(baseUrl)
+            payload = next
         }
-        Log.e(TAG, "Push subscribe failed: ${first.code} ${first.body}")
         return false
     }
+
+    /** Servers (API base URLs) that refused `deviceId` this launch. */
+    private val deviceIdRefused = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * The next payload after a 422, or null when nothing more can be dropped: `deviceId` when
+     * the error names it, then `language` on "not allowed", then an explicit `tokenType`.
+     */
+    internal fun retryPayload(payload: PushSubscriptionPayload, result: PushHttpResult): PushSubscriptionPayload? {
+        if (result.code != 422) return null
+        val body = result.body.orEmpty()
+        val notAllowed = body.contains("not allowed", ignoreCase = true)
+        return when {
+            payload.deviceId != null && body.contains("deviceId", ignoreCase = true) -> payload.copy(deviceId = null)
+            payload.language != null && notAllowed && body.contains("language", ignoreCase = true) -> payload.copy(language = null)
+            notAllowed && (payload.tokenType == TOKEN_TYPE_APNS || payload.tokenType == TOKEN_TYPE_FCM) -> payload.copy(tokenType = null)
+            payload.language != null && notAllowed -> payload.copy(language = null)
+            else -> null
+        }
+    }
+
+    /** Releases earlier tokens of this install's account and server, then remembers the new one. */
+    private suspend fun releaseStaleTokens(current: PushInstall.Registration, userToken: String) {
+        val all = PushInstall.remembered()
+        val keep = all.filter { it.token != current.token }.toMutableList()
+        for (old in PushInstall.staleFor(current, all)) {
+            val gone = runCatching {
+                val r = transport.unsubscribe(old.server, old.appId, old.token, userToken)
+                when {
+                    r.ok || r.code == 410 || r.code == 422 -> true
+                    r.code == 404 -> transport.deleteEndpoint(old.server, old.token, userToken).let { it.ok || it.code == 404 || it.code == 410 || it.code == 422 }
+                    else -> false
+                }
+            }.getOrDefault(false)
+            if (gone) keep.remove(old)
+        }
+        PushInstall.saveRemembered(keep + current)
+    }
+
+    /**
+     * Web `resolvePushLanguage`: `translates.readerLocale`, else `i18n.locale`, else the chat
+     * language the reader picked; null when none.
+     */
+    fun resolvePushLanguage(config: com.ethora.chat.core.config.ChatConfig?, chatLanguage: String?): String? =
+        listOf(config?.translates?.readerLocale, config?.i18n?.locale, chatLanguage)
+            .firstNotNullOfOrNull { it?.trim()?.takeIf { v -> v.isNotEmpty() } }
 
     private suspend fun registerViaGateway(
         registrationToken: String,

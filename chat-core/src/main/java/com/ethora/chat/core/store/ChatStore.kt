@@ -23,7 +23,15 @@ object ChatStore {
      * Mirrors React LoginWrapper: setBaseURL(config.baseUrl) on init.
      */
     fun setConfig(config: ChatConfig?) {
-        _config.value = config
+        hostConfig = config
+        // A server-published look (remoteAppearance) stays laid over every host config (C2).
+        _config.value = config?.let { RemoteAppearance.apply(it, RemoteAppearance.record) }
+        val remoteKey = config?.remoteAppearance?.let { "${it.appId}|${it.baseUrl}" }
+        if (remoteKey != lastRemoteKey) {
+            lastRemoteKey = remoteKey
+            RemoteAppearance.reset()
+            if (remoteKey != null) RemoteAppearance.refresh()
+        }
         // Web: a changed translates.readerLocale drives the reader's chat language.
         val readerLocale = config?.translates?.readerLocale?.takeIf { it.isNotBlank() }
         if (readerLocale != null && readerLocale != lastReaderLocale) {
@@ -34,6 +42,13 @@ object ChatStore {
     }
 
     private var lastReaderLocale: String? = null
+    @Volatile private var hostConfig: ChatConfig? = null
+    @Volatile private var lastRemoteKey: String? = null
+
+    /** The remote record changed: rebuild the effective config from the host one. */
+    internal fun reapplyRemoteAppearance() {
+        _config.value = hostConfig?.let { RemoteAppearance.apply(it, RemoteAppearance.record) }
+    }
 
     /**
      * Get current config (for auth style etc.)

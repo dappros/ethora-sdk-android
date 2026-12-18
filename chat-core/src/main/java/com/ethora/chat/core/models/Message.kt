@@ -65,8 +65,41 @@ data class Message(
     val clientEncrypted: String? = null,
     /** XEP-0184 delivery receipts: local part of each recipient -> time they were received.
      *  Session-only (not in MessageEntity), mirrors web Message.receivedBy. */
-    val receivedBy: Map<String, Long>? = null
-)
+    val receivedBy: Map<String, Long>? = null,
+    /** Async translation is on its way (`<translation-pending xmlns="ethora:translate"/>`). Session only. */
+    val translationPending: Boolean = false,
+    /** When the pending mark was set locally (edit or on-demand request), epoch ms. Session only. */
+    val translationPendingSince: Long? = null,
+    /** Trust & Safety: the server flagged an attachment (`<data isSensitive="true">`). */
+    val isSensitive: Boolean = false,
+    val sensitiveCategory: String? = null,
+    /** Moderation state of this message (`urn:ethora:moderation`). */
+    val moderation: Moderation? = null,
+    /** The sender's name was masked by a suspension ("Suspended account"). */
+    val senderMasked: Boolean = false,
+    /** Why a send failed, e.g. [FAILED_PEER_SUSPENDED] (no Retry then). */
+    val failedReason: String? = null,
+    /** A scheduled-call invite (`<data type="scheduledCall">`), rendered as a card. */
+    val scheduledCall: com.ethora.chat.core.call.booking.ScheduledCallMeta? = null
+) {
+    companion object {
+        const val FAILED_PEER_SUSPENDED = "peer-suspended"
+    }
+}
+
+/** Moderation state (web `message.moderation`): [action] is blur, hidden or deleted. */
+data class Moderation(val action: String, val category: String? = null, val by: String? = null) {
+    /** Personal or health information (pii / phi): its own wording. */
+    val isPersonal: Boolean get() = category?.lowercase() == "pii" || category?.lowercase() == "phi"
+
+    companion object {
+        const val BLUR = "blur"
+        const val HIDDEN = "hidden"
+        const val DELETED = "deleted"
+        const val RESTORE = "restore"
+        const val MASKED = "masked"
+    }
+}
 
 /**
  * Reply is an alias for Message

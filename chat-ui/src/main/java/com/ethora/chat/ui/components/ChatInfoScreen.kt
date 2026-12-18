@@ -19,6 +19,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import com.ethora.chat.core.models.Room
+import com.ethora.chat.core.config.isUserBlockEnabled
 import com.ethora.chat.core.models.RoomMember
 import com.ethora.chat.core.store.RoomManagementLogic
 import com.ethora.chat.core.store.RoomStore
@@ -47,12 +48,31 @@ fun ChatInfoScreen(
     val shown = liveRoom.firstOrNull { it.jid == room.jid } ?: room
     val canManage = RoomManagementLogic.canManageMembers(shown)
     val myXmpp = UserStore.currentUser.value?.xmppUsername?.substringBefore("@")
-    var showReport by remember { mutableStateOf(false) }
-    var showAddMember by remember { mutableStateOf(false) }
-    var memberToRemove by remember { mutableStateOf<RoomMember?>(null) }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     fun toast(message: String) { scope.launch { snackbar.showSnackbar(message) } }
+    val config by com.ethora.chat.core.store.ChatStore.config.collectAsState()
+    val canManageRoom = RoomManagementLogic.canManageRoom(shown, config?.disableRoomConfig == true)
+    val peer = RoomManagementLogic.privatePeer(shown, myXmpp)
+    val avatarUrl = RoomManagementLogic.roomAvatar(shown, myXmpp)
+    var editing by remember { mutableStateOf(false) }
+    var titleDraft by remember { mutableStateOf("") }
+    var descriptionDraft by remember { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmBlock by remember { mutableStateOf(false) }
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val pickPicture = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) scope.launch {
+            val ok = RoomPicture.replace(context, uri, shown)
+            if (!ok) toast(t("toast.failedToUpdateChat"))
+        }
+    }
+    var showReport by remember { mutableStateOf(false) }
+    var showAddMember by remember { mutableStateOf(false) }
+    var memberToRemove by remember { mutableStateOf<RoomMember?>(null) }
     val overrides = LocalChatThemeOverrides.current
     val screenBg = overrides.chatBackground ?: MaterialTheme.colorScheme.background
     val headerBg = overrides.headerBackground ?: MaterialTheme.colorScheme.surface
@@ -114,10 +134,10 @@ fun ChatInfoScreen(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
                     ) {
-                        val roomIcon = room.icon
-                        if (roomIcon != null && roomIcon.isNotBlank() && roomIcon != "none") {
+                        val roomIcon = avatarUrl
+                        if (roomIcon != null) {
                             AsyncImage(
-                                model = roomIcon,
+                                model = com.ethora.chat.core.networking.SecureFileUrl.withFileToken(roomIcon),
                                 contentDescription = room.name,
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop
@@ -134,14 +154,92 @@ fun ChatInfoScreen(
                     }
                     }
                     
-                    // Room name
-                    Text(
-                        text = room.name,
-                        style = MaterialTheme.typography.headlineMedium.copy(
-                            fontWeight = FontWeight.Bold
-                        ),
-                        color = onScreenBg
-                    )
+                    if (canManageRoom) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(onClick = { pickPicture.launch("image/*") }) {
+                                Text(t(if (avatarUrl != null) "action.changePhoto" else "action.addPhoto"))
+                            }
+                            if (!shown.icon.isNullOrBlank() && shown.icon != "none") {
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        if (!RoomPicture.remove(shown)) toast(t("toast.failedToUpdateChat"))
+                                    }
+                                }) { Text(t("action.removePhoto")) }
+                            }
+                        }
+                    }
+
+                    // Room name (web: title, else name), editable by a moderator (F15)
+                    if (editing) {
+                        OutlinedTextField(
+                            value = titleDraft,
+                            onValueChange = { titleDraft = it.take(120) },
+                            label = { Text(t("modal.chatProfile.chatName")) },
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (config?.disableChatInfo?.disableDescription != true) {
+                            OutlinedTextField(
+                                value = descriptionDraft,
+                                onValueChange = { descriptionDraft = it.take(2000) },
+                                label = { Text(t("modal.chatProfile.description")) },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            TextButton(enabled = !saving, onClick = { editing = false }) { Text(t("action.cancel")) }
+                            Button(enabled = !saving && titleDraft.isNotBlank(), onClick = {
+                                saving = true
+                                scope.launch {
+                                    val withDescription = config?.disableChatInfo?.disableDescription != true
+                                    val ok = runCatching {
+                                        com.ethora.chat.core.networking.RoomManagementAPIHelper.patchRoom(
+                                            chatName = shown.jid.substringBefore('@'),
+                                            title = titleDraft.trim(),
+                                            description = descriptionDraft.trim().takeIf { withDescription }
+                                        )
+                                    }.isSuccess
+                                    saving = false
+                                    if (ok) {
+                                        RoomStore.updateRoom(
+                                            shown.copy(
+                                                title = titleDraft.trim(),
+                                                description = if (withDescription) descriptionDraft.trim() else shown.description
+                                            )
+                                        )
+                                        editing = false
+                                        toast(t("toast.chatInfoUpdated"))
+                                    } else {
+                                        toast(t("toast.failedToUpdateChat"))
+                                    }
+                                }
+                            }) { Text(t("action.save")) }
+                        }
+                    } else {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = shown.title.ifBlank { shown.name },
+                                style = MaterialTheme.typography.headlineMedium.copy(
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = onScreenBg
+                            )
+                            if (peer != null && com.ethora.chat.core.store.SuspendedPeers.isSuspended(peer.xmppUsername)) {
+                                SuspendedBadge(modifier = Modifier.padding(start = 8.dp))
+                            }
+                        }
+                        if (canManageRoom) {
+                            TextButton(onClick = {
+                                titleDraft = shown.title.ifBlank { shown.name }
+                                descriptionDraft = shown.description.orEmpty()
+                                editing = true
+                            }) {
+                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text(t("action.editProfile"))
+                            }
+                        }
+                    }
 
                     // Member count
                     Text(
@@ -165,12 +263,32 @@ fun ChatInfoScreen(
                 }
             }
             
-            // Report the chat (any member)
-            item {
-                OutlinedButton(
-                    onClick = { showReport = true },
-                    modifier = Modifier.fillMaxWidth()
-                ) { Text(t("modal.report.chatTitle")) }
+            // Report the chat (any member but a moderator, web F14)
+            if (RoomManagementLogic.canReport(shown)) {
+                item {
+                    OutlinedButton(
+                        onClick = { showReport = true },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text(t("modal.report.chatTitle")) }
+                }
+            }
+            // Block the other person of a 1:1 chat (web F8)
+            if (peer != null && config.isUserBlockEnabled()) {
+                item {
+                    OutlinedButton(onClick = { confirmBlock = true }, modifier = Modifier.fillMaxWidth()) {
+                        Text(t("action.block"), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+            }
+            // Delete chat: moderators of group and public rooms (web F14)
+            if (canManageRoom) {
+                item {
+                    OutlinedButton(
+                        onClick = { confirmDelete = true },
+                        modifier = Modifier.fillMaxWidth(),
+                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.error)
+                    ) { Text(t("action.deleteChat"), color = MaterialTheme.colorScheme.error) }
+                }
             }
 
             // Members list
@@ -209,11 +327,45 @@ fun ChatInfoScreen(
         }
     }
 
+    if (confirmBlock && peer != null) {
+        BlockUserDialog(
+            peer = peer.xmppUsername.orEmpty(),
+            displayName = listOfNotNull(peer.firstName, peer.lastName).joinToString(" ").ifBlank { peer.name.orEmpty() },
+            roomJidForReport = shown.jid,
+            onDismiss = { confirmBlock = false },
+            onBlocked = onBack
+        )
+    }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text(t("modal.deleteChat.title")) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    scope.launch {
+                        val ok = runCatching {
+                            com.ethora.chat.core.networking.RoomManagementAPIHelper.deleteRoom(shown.jid.substringBefore('@'))
+                        }.isSuccess
+                        if (ok) {
+                            RoomStore.removeRoom(shown.jid)
+                            com.ethora.chat.core.store.RoomRemoval.notifyRemoved(shown.jid)
+                            onBack()
+                        } else {
+                            toast(t("toast.error"))
+                        }
+                    }
+                }) { Text(t("action.delete"), color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(t("action.cancel")) } }
+        )
+    }
+
     if (showReport) {
         ReportRoomDialog(
             room = shown,
             onDismiss = { showReport = false },
-            onResult = { ok -> toast(if (ok) t("toast.success") else t("toast.error")) }
+            onResult = { ok -> toast(if (ok) t("toast.reportSent") else t("toast.reportFailed")) }
         )
     }
     if (showAddMember) {
