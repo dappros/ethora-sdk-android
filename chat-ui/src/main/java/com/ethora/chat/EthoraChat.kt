@@ -795,7 +795,10 @@ fun Chat(
         // The pending-JID deep-link below is always live.
         val fcmToken by PushNotificationManager.fcmToken.collectAsState()
         if (config.pushNotifications?.enabled == true) {
-            LaunchedEffect(fcmToken, currentUser?.walletAddress) {
+            // The push language follows the reader: a change re-registers the same token (web 31982f65).
+            val readerChatLanguage by com.ethora.chat.core.store.ReaderLanguageStore.chatLanguage.collectAsState()
+            val pushLanguage = com.ethora.chat.core.push.PushRegistration.resolvePushLanguage(config, readerChatLanguage)
+            LaunchedEffect(fcmToken, currentUser?.walletAddress, pushLanguage) {
                 val token = fcmToken
                 if (token != null && currentUser != null) {
                     android.util.Log.d("EthoraChat", "🔔 Push: subscribing to backend (token=${token.take(10)}...)")
