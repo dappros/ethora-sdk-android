@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- PendingMediaSendQueue.pendingUploadsDir: the camera app writes its photo here -->
+    <files-path name="ethora_uploads" path="pending_uploads/" />
+    <!-- RemoteFiles and SealedFiles: a document handed to another app to open -->
+    <cache-path name="ethora_files" path="ethora-files/" />
+    <cache-path name="ethora_sealed" path="ethora-sealed/" />
+</paths>

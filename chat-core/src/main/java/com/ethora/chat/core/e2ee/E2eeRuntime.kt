@@ -29,7 +29,24 @@ object E2eeRuntime {
         /** The room is not end-to-end encrypted, so nothing was done. */
         object NotEncrypted : Outcome()
         class Encrypted(val stanza: XmlElement) : Outcome()
-        class Failed(val reason: String) : Outcome()
+        class Failed(val reason: String) : Outcome() {
+            /** The room's members are unknown, so nothing may be sent, not even in clear. */
+            val mustNotSend: Boolean get() = reason.startsWith(RoomRoster.MEMBERS_UNKNOWN)
+        }
+    }
+
+    private val roster = RoomRoster { roomJid ->
+        val api = com.ethora.chat.core.networking.RoomManagementAPIHelper
+        val name = roomJid.substringBefore('@')
+        fun accounts(members: List<com.ethora.chat.core.models.RoomMember>) =
+            members.mapNotNull { it.xmppUsername?.substringBefore('@')?.lowercase()?.takeIf(String::isNotBlank) }
+        // The room gives the count as of now, but only the first members of a big room.
+        val room = api.getRoomByName(name)
+        val first = accounts(room.members.orEmpty()).distinct()
+        val total = maxOf(room.usersCnt ?: 0, room.members?.size ?: 0)
+        val all = if (RoomRoster.isComplete(first, room.usersCnt ?: Int.MAX_VALUE)) first
+        else first + accounts(api.getAllMembers(name))
+        RoomRoster.Answer(all, total.takeIf { it > 0 })
     }
 
     fun setEnabled(value: Boolean) {
@@ -70,6 +87,7 @@ object E2eeRuntime {
 
     /** Drops the in-memory manager. Stored keys survive, so a re-login resumes. */
     fun stop() {
+        roster.clear()
         manager = null
         starting = null
     }
@@ -78,6 +96,42 @@ object E2eeRuntime {
     fun isE2eeRoom(roomJid: String): Boolean {
         if (!enabled) return false
         return RoomStore.getRoomByJid(roomJid.substringBefore('/'))?.e2ee == true
+    }
+
+    /**
+     * False while a text for [roomJid] could leak: encryption is on, and the room is absent or only a
+     * placeholder, so nobody knows yet whether it is encrypted. A stored room is trusted: the
+     * backend sets the flag when the chat is created.
+     */
+    fun mayDecideForText(roomJid: String): Boolean =
+        textRouteKnown(enabled, RoomStore.getRoomByJid(roomJid.substringBefore('/')))
+
+    internal fun textRouteKnown(enabled: Boolean, room: com.ethora.chat.core.models.Room?): Boolean =
+        !enabled || (room != null && !room.isPlaceholder)
+
+    /**
+     * Whether [message] may be edited. An edit travels in clear, so it is refused next to an
+     * encrypted original; a message that went out in clear anyway can still be corrected.
+     */
+    fun canEditMessage(message: com.ethora.chat.core.models.Message): Boolean =
+        message.unencrypted == true || !isE2eeRoom(message.roomJid)
+
+    fun attachmentRoute(roomJid: String, queuedE2ee: Boolean?): AttachmentRoute =
+        AttachmentRoute.of(enabled, queuedE2ee, RoomStore.getRoomByJid(roomJid.substringBefore('/')))
+
+    /** The mark an attachment is queued with: null when it is not known whether the room is encrypted. */
+    fun knownE2ee(roomJid: String): Boolean? =
+        if (!enabled) null
+        else RoomStore.getRoomByJid(roomJid.substringBefore('/'))?.takeIf { it.e2eeKnown && !it.isPlaceholder }?.e2ee
+
+    /** The complete recipient list, asked from the server when the room list has only part of it. */
+    private suspend fun recipients(roomJid: String, domain: String): List<String> {
+        val room = roomJid.substringBefore('/')
+        return roster.resolve(
+            room,
+            memberJids(room, domain).map { it.substringBefore('@') }.distinct(),
+            RoomStore.getRoomByJid(room)?.usersCnt ?: 0
+        ).map { "$it@$domain".lowercase() }
     }
 
     /** Bare JIDs of every room member on [domain]: the recipients of an encrypted message. */
@@ -106,12 +160,14 @@ object E2eeRuntime {
         return try {
             val stanza = manager.encryptGroupMessage(
                 room,
-                memberJids(room, domain),
+                recipients(room, domain),
                 content,
                 id,
                 cleartext
             )
             Outcome.Encrypted(stanza)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
             Outcome.Failed(e.message ?: e.javaClass.simpleName)
         }

@@ -12,10 +12,10 @@ data class AttachmentsConfig(
     val maxFiles: Int = MessageAttachments.MAX_PER_MESSAGE,
     val maxFileSizeMb: Double? = null,
     /**
-     * Web `captionMode`: `separate` (default) sends the media without a caption and the caption
-     * as its own text message after the media send settles; `inline` puts it on the media.
+     * `inline` (default, as in React Native) puts the typed text on the media message as its
+     * caption; `separate` sends it as its own text message after the media send settles.
      */
-    val captionMode: String = CAPTION_SEPARATE
+    val captionMode: String = CAPTION_INLINE
 ) {
     val effectiveMaxFiles: Int
         get() = maxFiles.coerceIn(1, MessageAttachments.MAX_PER_MESSAGE)

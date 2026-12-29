@@ -19,10 +19,22 @@ object PushNotificationManager {
     private const val PREFS_NAME = "ethora_push_prefs"
     private const val KEY_FCM_TOKEN = "fcm_token"
     private const val KEY_SUBSCRIBED_ROOMS = "subscribed_rooms"
+    private const val KEY_FCM_TOKEN_TYPE = "fcm_token_type"
+    private const val KEY_PUSH_KEY = "push_key"
     private const val KEY_PENDING_NOTIFICATION_JID = "pending_notification_jid"
+    private const val KEY_PENDING_AT = "pending_notification_at"
+
+    /** How long a tapped push waits for its room (RN: 5 minutes). */
+    const val PENDING_ROOM_TTL_MS = 300_000L
+    private const val SUBSCRIBE_CONCURRENCY = 8
 
     private var prefs: SharedPreferences? = null
-    private val subscribedRooms = mutableSetOf<String>()
+    private val subscribedRooms: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+    private var pendingExpiry: Job? = null
+
+    /** Public key for encrypted pushes, sent with the registration; null keeps them in the clear. */
+    val pushKey: StateFlow<String?> get() = _pushKey
+    private val _pushKey = MutableStateFlow<String?>(null)
 
     private val _fcmToken = MutableStateFlow<String?>(null)
     val fcmToken: StateFlow<String?> = _fcmToken
@@ -42,14 +54,20 @@ object PushNotificationManager {
         val storedToken = prefs?.getString(KEY_FCM_TOKEN, null)
         if (storedToken != null) {
             _fcmToken.value = storedToken
+            fcmTokenType = prefs?.getString(KEY_FCM_TOKEN_TYPE, null) ?: PushRegistration.detectTokenType(storedToken)
+            _pushKey.value = prefs?.getString(KEY_PUSH_KEY, null)
             Log.d(TAG, "🔔 Restored FCM token from prefs (${storedToken.take(10)}...)")
         }
 
         val storedJid = prefs?.getString(KEY_PENDING_NOTIFICATION_JID, null)
         if (storedJid != null) {
-            _pendingNotificationJid.value = storedJid
-            prefs?.edit()?.remove(KEY_PENDING_NOTIFICATION_JID)?.apply()
-            Log.d(TAG, "🔔 Restored pending notification JID: $storedJid")
+            val left = PENDING_ROOM_TTL_MS - (System.currentTimeMillis() - (prefs?.getLong(KEY_PENDING_AT, 0L) ?: 0L))
+            prefs?.edit()?.remove(KEY_PENDING_NOTIFICATION_JID)?.remove(KEY_PENDING_AT)?.apply()
+            if (left > 0 && _pendingNotificationJid.value == null) {
+                _pendingNotificationJid.value = storedJid
+                expirePendingAfter(storedJid, left)
+                Log.d(TAG, "🔔 Restored pending notification JID: $storedJid")
+            }
         }
     }
 
@@ -62,10 +80,19 @@ object PushNotificationManager {
      * Store the device push token handed over by the host app. Host apps call
      * this through `EthoraChatSdk.registerPushToken`.
      */
-    fun setFcmToken(token: String, tokenType: String = PushRegistration.detectTokenType(token)) {
-        _fcmToken.value = token
+    fun setFcmToken(
+        token: String,
+        tokenType: String = PushRegistration.detectTokenType(token),
+        pushKey: String? = this.pushKey.value
+    ) {
         fcmTokenType = tokenType
-        prefs?.edit()?.putString(KEY_FCM_TOKEN, token)?.apply()
+        _pushKey.value = pushKey
+        _fcmToken.value = token
+        prefs?.edit()
+            ?.putString(KEY_FCM_TOKEN, token)
+            ?.putString(KEY_FCM_TOKEN_TYPE, tokenType)
+            ?.putString(KEY_PUSH_KEY, pushKey)
+            ?.apply()
         Log.d(TAG, "🔔 FCM token stored (${token.take(10)}...) type=$tokenType")
     }
 
@@ -98,6 +125,7 @@ object PushNotificationManager {
         baseUrl: String = ChatStore.getEffectiveBaseUrl(),
         tokenType: String = fcmTokenType
     ): Boolean {
+        if (!PushPreferenceStore.enabled.value) return false
         return PushRegistration.register(
             registrationToken = fcmToken,
             tokenType = tokenType,
@@ -143,61 +171,97 @@ object PushNotificationManager {
         xmppClient: XMPPClient,
         roomJids: List<String>
     ) {
-        var successful = 0
-        var failed = 0
-        val failedRooms = mutableListOf<String>()
-        for (jid in roomJids) {
-            if (!currentCoroutineContext().isActive) {
-                Log.d(TAG, "Room subscription loop cancelled")
-                break
-            }
-            val result = subscribeToRoom(xmppClient, jid)
-            if (result) {
-                successful++
-            } else {
-                failed++
-                failedRooms.add(jid)
-            }
-            delay(100)
-        }
-        // Second pass for transient failures (connection race / stanza timeout).
-        if (failedRooms.isNotEmpty()) {
+        // Bounded: eight at a time (RN), and a second pass for connection races and timeouts.
+        val failedRooms = subscribeBatch(xmppClient, roomJids.distinct())
+        val stillFailed = if (failedRooms.isEmpty()) emptyList() else {
             delay(1200)
-            val retryFailed = mutableListOf<String>()
-            for (jid in failedRooms) {
-                val retryOk = subscribeToRoom(xmppClient, jid)
-                if (retryOk) {
-                    successful++
-                    failed--
-                } else {
-                    retryFailed.add(jid)
-                }
-                delay(120)
-            }
-            if (retryFailed.isNotEmpty()) {
-                Log.w(TAG, "Rooms still not subscribed after retry (${retryFailed.size}): ${retryFailed.take(5)}")
-            }
+            subscribeBatch(xmppClient, failedRooms)
         }
-        Log.d(TAG, "Room subscription complete: $successful succeeded, $failed failed")
+        if (stillFailed.isNotEmpty()) {
+            Log.w(TAG, "Rooms still not subscribed after retry (${stillFailed.size}): ${stillFailed.take(5)}")
+        }
+        Log.d(TAG, "Room subscription complete: ${roomJids.size - stillFailed.size} succeeded, ${stillFailed.size} failed")
     }
 
-    fun setPendingNotificationJid(jid: String) {
-        _pendingNotificationJid.value = jid
-        prefs?.edit()?.putString(KEY_PENDING_NOTIFICATION_JID, jid)?.apply()
-        Log.d(TAG, "Pending notification JID set: $jid")
+    /** Returns the rooms that failed. */
+    private suspend fun subscribeBatch(xmppClient: XMPPClient, jids: List<String>): List<String> =
+        jids.chunked(SUBSCRIBE_CONCURRENCY).flatMap { chunk ->
+            coroutineScope {
+                chunk.map { jid -> async { jid.takeUnless { subscribeToRoom(xmppClient, jid) } } }.awaitAll()
+            }.filterNotNull()
+        }
+
+    /**
+     * Remembers the room a tapped push names until the room list has it. A bare room name gets
+     * the conference domain. Held for [PENDING_ROOM_TTL_MS]: a much later login must not jump there.
+     */
+    fun setPendingNotificationJid(jid: String, now: Long = System.currentTimeMillis()) {
+        val room = normalizeRoomJid(jid)
+        if (room.isEmpty()) return
+        _pendingNotificationJid.value = room
+        prefs?.edit()?.putString(KEY_PENDING_NOTIFICATION_JID, room)?.putLong(KEY_PENDING_AT, now)?.apply()
+        expirePendingAfter(room, PENDING_ROOM_TTL_MS)
+        Log.d(TAG, "Pending notification JID set: $room")
+    }
+
+    private fun expirePendingAfter(room: String, ms: Long) {
+        pendingExpiry?.cancel()
+        pendingExpiry = scope.launch {
+            delay(ms)
+            if (_pendingNotificationJid.value == room) clearPendingNotificationJid()
+        }
+    }
+
+    /** Whether [roomJid] is the room a tapped push asked for (compared by bare, lowercased JID). */
+    fun isPendingRoom(roomJid: String): Boolean {
+        val pending = _pendingNotificationJid.value ?: return false
+        val wanted = normalizeRoomJid(pending).lowercase()
+        val candidate = roomJid.substringBefore("/").trim().lowercase()
+        return if (wanted.contains("@")) candidate == wanted else candidate.substringBefore("@") == wanted
+    }
+
+    /** `room@conference/nick` and a bare `room` both become `room@conference`. */
+    internal fun normalizeRoomJid(
+        jid: String,
+        conference: String? = runCatching { ChatStore.getEffectiveConference() }.getOrNull()
+    ): String {
+        val bare = jid.trim().substringBefore("/")
+        return if (bare.isEmpty() || bare.contains("@") || conference.isNullOrBlank()) bare else "$bare@$conference"
     }
 
     fun clearPendingNotificationJid() {
+        pendingExpiry?.cancel()
         _pendingNotificationJid.value = null
-        prefs?.edit()?.remove(KEY_PENDING_NOTIFICATION_JID)?.apply()
+        prefs?.edit()?.remove(KEY_PENDING_NOTIFICATION_JID)?.remove(KEY_PENDING_AT)?.apply()
     }
 
+    /**
+     * Logout: forgets the account's room subscriptions and pending room. The device token stays,
+     * so the next sign-in registers it again without a new `onNewToken`.
+     */
     fun reset() {
         subscribedRooms.clear()
-        fcmTokenType = PushRegistration.TOKEN_TYPE_FCM
+        prefs?.edit()?.remove(KEY_SUBSCRIBED_ROOMS)?.apply()
+        clearPendingNotificationJid()
+        PushRegistration.forgetSession()
+    }
+
+    /** The user turned pushes off on this device: the server forgets it, the token stays for later. */
+    suspend fun releaseFromServer(): Boolean {
+        val released = releaseRegistration(com.ethora.chat.core.store.UserStore.currentUser.value?.token, _fcmToken.value)
+        PushRegistration.forgetSession()
+        return released
+    }
+
+    /** Removes the token from the server and from this device (RN `unregisterPushToken`). */
+    suspend fun unregisterToken(): Boolean {
+        val token = _fcmToken.value ?: return false
+        val released = releaseRegistration(com.ethora.chat.core.store.UserStore.currentUser.value?.token, token)
         _fcmToken.value = null
-        _pendingNotificationJid.value = null
-        prefs?.edit()?.clear()?.apply()
+        _pushKey.value = null
+        prefs?.edit()?.remove(KEY_FCM_TOKEN)?.remove(KEY_FCM_TOKEN_TYPE)?.remove(KEY_PUSH_KEY)?.apply()
+        PushRegistration.forgetSession()
+        return released
     }
 
     private fun loadSubscribedRooms() {

@@ -2,7 +2,16 @@ package com.ethora.chat
 
 import com.ethora.chat.core.call.booking.ScheduledCallOpener
 import com.ethora.chat.core.call.booking.ScheduledCallRules
+import com.ethora.chat.core.call.CallPush
+import com.ethora.chat.core.call.CallPushActions
+import com.ethora.chat.core.call.CallPushIntent
+import com.ethora.chat.core.push.PushDiagnostics
+import com.ethora.chat.core.push.PushKeyStore
+import com.ethora.chat.core.push.SealedPush
+import com.ethora.chat.ui.call.IncomingCallNotifier
+import com.ethora.chat.ui.notifications.EncryptedPushNotifier
 import android.content.Context
+import android.content.Intent
 import com.ethora.chat.core.persistence.ChatDatabase
 import com.ethora.chat.core.persistence.ChatPersistenceManager
 import com.ethora.chat.core.persistence.LocalStorage
@@ -26,6 +35,10 @@ object EthoraChatSdk {
     @Volatile
     private var initialized = false
 
+    /** Application context, for calls that come without one. */
+    @Volatile
+    private var appContextRef: Context? = null
+
     @JvmStatic
     @Synchronized
     fun initialize(context: Context) {
@@ -45,7 +58,10 @@ object EthoraChatSdk {
         ScrollPositionStore.initialize(appContext)
         MessageLoader.initialize(LocalStorage(appContext))
         PendingMediaSendQueue.initialize(appContext)
+        com.ethora.chat.core.push.PushPreferenceStore.init(appContext)
         PushNotificationManager.initialize(appContext)
+        appContextRef = appContext
+        com.ethora.chat.core.service.AppVisibility.install(appContext)
 
         initialized = true
         android.util.Log.d("EthoraChatSdk", "✅ EthoraChatSdk initialized")
@@ -60,23 +76,85 @@ object EthoraChatSdk {
      * token with the backend once `ChatConfig.pushNotifications.enabled` is true.
      *
      * @param tokenType "fcm", "apns" or "apns-voip". Detected from the token when null.
+     * @param encrypted registers a key of this device with the token: message pushes then arrive
+     *   encrypted, as data only. Pass them to [showEncryptedPush] (or [openEncryptedPush]). Needs
+     *   [initialize] first; without a working key store the token is registered in the clear.
+     *   A backend that does not know encrypted pushes refuses the registration and the device gets
+     *   no pushes (see `lastError` in [getPushDiagnostics]): it is never registered in the clear instead.
      */
     @JvmStatic
-    fun registerPushToken(token: String, tokenType: String? = null) {
+    @JvmOverloads
+    fun registerPushToken(token: String, tokenType: String? = null, encrypted: Boolean = false) {
         PushNotificationManager.setFcmToken(
             token,
-            tokenType ?: PushRegistration.detectTokenType(token)
+            tokenType ?: PushRegistration.detectTokenType(token),
+            if (encrypted) appContextRef?.let { PushKeyStore.ensurePublicKey(it) } else null
         )
     }
 
+    /** Removes the device token from the server and from the SDK; true when the server released it. */
+    suspend fun unregisterPushToken(): Boolean = PushNotificationManager.unregisterToken()
+
+    /** The token handed to [registerPushToken], or null. */
+    @JvmStatic
+    fun getRegisteredPushToken(): String? = PushNotificationManager.fcmToken.value
+
+    /** What the SDK registered for push, for a debug screen (never a whole token). */
+    @JvmStatic
+    fun getPushDiagnostics(): PushDiagnostics = PushRegistration.diagnostics()
+
+    /** True for an encrypted message push. */
+    @JvmStatic
+    fun isEncryptedPush(data: Map<String, String?>): Boolean = SealedPush.envelopeOf(data) != null
+
+    /** Decrypts an encrypted push with this device's key; null when [data] is not one. */
+    @JvmStatic
+    fun openEncryptedPush(context: Context, data: Map<String, String?>): SealedPush.Result? =
+        SealedPush.envelopeOf(data)?.let { SealedPush.open(it, PushKeyStore.load(context)) }
+
     /**
-     * Pass a tapped push payload to the SDK. The room named by `jid`,
-     * `chatJid`, `roomJid` or `roomJID` is opened once the room list is loaded.
+     * Decrypts an encrypted push and shows its notification (one per chat, reactions silently);
+     * a push that does not open shows a neutral "New message". Nothing is shown while the app is
+     * on screen. Call it from the messaging service, on its background thread.
      *
-     * @return true when the payload named a room.
+     * @return false when [data] is not an encrypted push.
+     */
+    @JvmStatic
+    fun showEncryptedPush(context: Context, data: Map<String, String?>): Boolean =
+        EncryptedPushNotifier.show(context, data)
+
+    /** True for an incoming-call push. */
+    @JvmStatic
+    fun isCallPush(data: Map<String, String?>): Boolean = CallPush.isCallPush(data)
+
+    /** Shows the incoming-call notification for a call push; false when it is not one or is too late. */
+    @JvmStatic
+    fun showIncomingCall(context: Context, data: Map<String, String>): Boolean = IncomingCallNotifier.show(context, data)
+
+    /** Rings, answers or declines the call of a push from the host's own call notification. */
+    @JvmStatic
+    @JvmOverloads
+    fun handleCallPush(data: Map<String, String?>, intent: CallPushIntent = CallPushIntent.RING): Boolean =
+        CallPushActions.handle(data, intent)
+
+    /**
+     * Call from the activity's `onCreate` and `onNewIntent`: applies a tap on one of the SDK's own
+     * notifications (incoming call, ongoing call, encrypted message). False for any other intent.
+     */
+    @JvmStatic
+    fun handleLaunchIntent(context: Context, intent: Intent?): Boolean =
+        IncomingCallNotifier.handleLaunchIntent(context, intent) || EncryptedPushNotifier.handleLaunchIntent(intent)
+
+    /**
+     * Pass a tapped push payload to the SDK. A call push rings in the app, a scheduled-call
+     * reminder opens its sheet; else the room named by `jid`, `chatJid`, `roomJid` or `roomJID`
+     * is opened once the room list is loaded.
+     *
+     * @return true when the payload was one of these.
      */
     @JvmStatic
     fun handlePushPayload(data: Map<String, String?>): Boolean {
+        if (CallPushActions.handle(data)) return true
         // A scheduled-call reminder opens the pre-join sheet, before the generic room open.
         if (ScheduledCallOpener.handleScheduledCallPush(data)) return true
         val jid = PushNotificationManager.roomJidFromPayload(data) ?: return false

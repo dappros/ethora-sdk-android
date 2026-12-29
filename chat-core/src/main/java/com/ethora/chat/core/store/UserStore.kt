@@ -24,7 +24,7 @@ object UserStore {
     
     // Persistence manager
     private var persistenceManager: ChatPersistenceManager? = null
-    private val persistenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val persistenceScope = CoroutineScope(Dispatchers.IO.limitedParallelism(1) + SupervisorJob())
     
     /**
      * Initialize with persistence manager
@@ -126,10 +126,24 @@ object UserStore {
         ReaderLanguageStore.applyProfile(user?.appLanguage, user?.chatLanguage, languagesEnabled)
     }
 
+    /** Signing in as somebody else must not show the previous account's chats. */
+    private fun dropOtherAccountData(next: User?) {
+        val previous = _currentUser.value ?: return
+        if (next == null || com.ethora.chat.core.service.SessionRules.sameAccount(previous, next)) return
+        com.ethora.chat.core.xmpp.OutboundSendQueue.clear()
+        RoomStore.clear()
+        MessageStore.clear()
+        PendingMediaSendQueue.clear(deleteLocalFiles = true)
+        ScrollPositionStore.clearAll()
+        MessageLoader.reset()
+        InitBeforeLoadFlow.reset()
+    }
+
     /**
      * Set current user
      */
     fun setUser(user: User?) {
+        dropOtherAccountData(user)
         _currentUser.value = user
         _token.value = user?.token
         _refreshToken.value = user?.refreshToken
@@ -149,6 +163,7 @@ object UserStore {
         token: String,
         refreshToken: String
     ) {
+        dropOtherAccountData(user)
         _currentUser.value = user.copy(token = token, refreshToken = refreshToken)
         _token.value = token
         _refreshToken.value = refreshToken
@@ -237,11 +252,9 @@ object UserStore {
         _refreshToken.value = null
         _fileToken.value = null
         _selectedUser.value = null
-        // Persist cleared state (background)
-        persistenceScope.launch {
-            persistenceManager?.saveUser(null)
-            persistenceManager?.saveTokens(null, null)
-        }
+        UserDirectory.reset()
+        persistUser()
+        persistTokens()
     }
     
     /**

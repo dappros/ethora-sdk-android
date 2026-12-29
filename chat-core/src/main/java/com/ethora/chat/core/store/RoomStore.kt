@@ -52,6 +52,9 @@ object RoomStore {
     // Persistence manager
     private var persistenceManager: ChatPersistenceManager? = null
     private val persistenceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /** Writes run one at a time and save what is current then, so a late "clear" cannot win over a login. */
+    private val persistenceWrites = CoroutineScope(Dispatchers.IO.limitedParallelism(1) + SupervisorJob())
     
     /**
      * Initialize with persistence manager
@@ -108,7 +111,7 @@ object RoomStore {
      */
     private fun persistRooms() {
         val persistence = persistenceManager ?: return
-        persistenceScope.launch {
+        persistenceWrites.launch {
             try {
                 persistence.saveRooms(_rooms.value)
             } catch (e: Exception) {
@@ -122,7 +125,7 @@ object RoomStore {
      */
     private fun persistCurrentRoomJid() {
         val persistence = persistenceManager ?: return
-        persistenceScope.launch {
+        persistenceWrites.launch {
             try {
                 persistence.saveCurrentRoomJid(_currentRoom.value?.jid)
             } catch (e: Exception) {
@@ -144,6 +147,9 @@ object RoomStore {
         // Apply any server-supplied read markers that arrived before these
         // rooms were known locally — see `pendingLastViewedByJid`.
         drainPendingLastViewed()
+        _rooms.value.filter { (it.apiUnreadCount ?: 0) > 0 }.forEach {
+            updateUnreadCount(it.jid, MessageStore.getMessagesForRoom(it.jid))
+        }
     }
 
     /**
@@ -220,17 +226,19 @@ object RoomStore {
         val prev = _currentRoom.value
 
         // While a room is open ChatRoomView keeps lastViewedTimestamp=0.
-        // Bump to "now" before recomputing so a list-switch doesn't flash a
-        // full badge on the outgoing room.
-        if (prev != null && prev.jid != room?.jid && (prev.lastViewedTimestamp ?: 0L) <= 0L) {
-            val now = System.currentTimeMillis()
-            updateRoom(prev.copy(lastViewedTimestamp = now))
+        // Stamp the outgoing room before recomputing so a list-switch doesn't
+        // flash a full badge on it.
+        if (prev != null && prev.jid != room?.jid && (getRoomByJid(prev.jid)?.lastViewedTimestamp ?: 0L) <= 0L) {
+            markRoomLeft(prev.jid)
         }
 
+        if (room != null && prev?.jid != room.jid) forgetLeave(room.jid)
         _currentRoom.value = room
         persistCurrentRoomJid()
 
         if (room != null) {
+            // Opened: the server's count is dealt with.
+            getRoomByJid(room.jid)?.takeIf { (it.apiUnreadCount ?: 0) > 0 }?.let { updateRoom(it.copy(apiUnreadCount = 0)) }
             val messagesForRoom = com.ethora.chat.core.store.MessageStore.getMessagesForRoom(room.jid)
             updateUnreadCount(room.jid, messagesForRoom)
         }
@@ -387,19 +395,54 @@ object RoomStore {
      */
     fun resolveReadMarkerOnLeave(roomJid: String): Long {
         val room = getRoomByJid(roomJid) ?: return 0L
-        val existing = room.lastViewedTimestamp ?: 0L
-        val fromRoom = room.lastMessageTimestamp ?: 0L
-        val fromStore = MessageStore.lastKnownTimestamp(roomJid)
-        val latest = maxOf(fromRoom, fromStore)
-        val resolved = if (latest > existing) latest else existing
-        if (resolved > 0L) return resolved
-        // No prior marker and no known messages. A 0 marker is NOT "everything
-        // unread" — updateUnreadCount treats baseline <= 0 as "no baseline →
-        // count nothing", so persisting 0 here (locally AND to chatjson via
-        // the callers) permanently disables this room's badge. The user just
-        // left a room they were actively viewing, so "read up to now" is the
-        // truthful marker — same seeding rule the bootstrap applies (step 6b).
-        return System.currentTimeMillis()
+        return ReadMarkers.onLeave(
+            newestAcked = ReadMarkers.newestAcked(MessageStore.getMessagesForRoom(roomJid)),
+            existing = room.lastViewedTimestamp ?: 0L,
+            boundary = readBoundaries[roomJid]
+        )
+    }
+
+    private val readBoundaries = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    /** Rooms left and not opened again, with the marker they were left at. */
+    private val leftMarkers = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun forgetLeave(roomJid: String) {
+        // The boundary belongs to the visit that ended.
+        if (leftMarkers.remove(roomJid) != null) readBoundaries.remove(roomJid)
+    }
+
+    /**
+     * The reader scrolled up: [timestamp] is the newest message they had seen by then, so later
+     * ones stay unread if they leave from there. Null: they are at the bottom.
+     */
+    fun setReadBoundary(roomJid: String, timestamp: Long?) {
+        // A room that is closing still lays itself out; that is not reading.
+        if (leftMarkers.containsKey(roomJid) && _currentRoom.value?.jid != roomJid) return
+        leftMarkers.remove(roomJid)
+        if (timestamp != null && timestamp > 0) readBoundaries[roomJid] = timestamp else readBoundaries.remove(roomJid)
+    }
+
+    /**
+     * Stamps the read marker of a room being left and returns it, 0 when there is nothing to
+     * anchor it to. Such an empty room still starts counting unread messages from now on, on this
+     * device only: a device time must never reach the shared markers.
+     *
+     * Leaving one room is reported from several places (back, the screen's disposal, losing the
+     * focus). All get the marker of the first call until the room is opened again.
+     */
+    fun markRoomLeft(roomJid: String): Long {
+        leftMarkers[roomJid]?.let { return it }
+        val marker = resolveReadMarkerOnLeave(roomJid)
+        leftMarkers[roomJid] = marker
+        if (marker > 0L) {
+            setLastViewedTimestamp(roomJid, marker)
+        } else {
+            getRoomByJid(roomJid)?.takeIf { (it.unreadBaselineTimestamp ?: 0L) <= 0L }?.let {
+                updateRoom(it.copy(unreadBaselineTimestamp = System.currentTimeMillis()))
+            }
+        }
+        return marker
     }
 
     /**
@@ -408,6 +451,8 @@ object RoomStore {
      * When a room is closed, set to current timestamp
      */
     fun setLastViewedTimestamp(roomJid: String, timestamp: Long) {
+        // 0: being read again.
+        if (timestamp <= 0L) forgetLeave(roomJid)
         val room = getRoomByJid(roomJid)
         if (room == null) {
             // Park the timestamp until the room shows up — see
@@ -437,6 +482,8 @@ object RoomStore {
             unreadCapped = false
         )
         updateRoom(updatedRoom)
+        // A marker older than the newest message (another device, or left scrolled up) leaves some unread.
+        if (timestamp > 0L) updateUnreadCount(roomJid, MessageStore.getMessagesForRoom(roomJid))
         com.ethora.chat.core.store.MessageStore.renormalizeRoomDelimiter(roomJid)
         android.util.Log.d("RoomStore", "📅 lastViewedTimestamp=$timestamp + unread zeroed room=$roomJid")
     }
@@ -607,8 +654,21 @@ object RoomStore {
             passes
         }
 
-        val unread = countable.coerceAtMost(MAX_UNREAD_COUNT)
-        val capped = countable > MAX_UNREAD_COUNT
+        val seededAt = room.apiUnreadSeededAt ?: 0L
+        val total = if ((room.apiUnreadCount ?: 0) <= 0) countable else UnreadRules.withServerCount(
+            local = countable,
+            serverCount = room.apiUnreadCount,
+            newerThanSeed = messages.count { msg ->
+                val ts = msg.timestamp ?: msg.date.time
+                ts > seededAt && ts > lastViewed && msg.id != "delimiter-new" && msg.pending != true &&
+                    msg.sendFailed != true && msg.isDeleted != true && msg.isSystemMessage != "true" &&
+                    !isOwnMessage(msg, currentUser)
+            },
+            lastViewed = lastViewed,
+            serverLastMessageAt = room.lastMessage?.date?.time ?: 0L
+        )
+        val unread = total.coerceAtMost(MAX_UNREAD_COUNT)
+        val capped = total > MAX_UNREAD_COUNT
         android.util.Log.d("RoomStoreUnreadDbg",
             "RESULT room=$roomJid countable=$countable unread=$unread (prev=${room.unreadMessages}) capped=$capped")
 
@@ -710,11 +770,10 @@ object RoomStore {
         _roomLoadingStates.value = emptyMap()
         _isLoading.value = false
         pendingLastViewedByJid.clear()
-        // Persist cleared state (background)
-        persistenceScope.launch {
-            persistenceManager?.saveRooms(emptyList())
-            persistenceManager?.saveCurrentRoomJid(null)
-        }
+        readBoundaries.clear()
+        leftMarkers.clear()
+        persistRooms()
+        persistCurrentRoomJid()
     }
     
     /**

@@ -97,7 +97,8 @@ object MessageAttachments {
                     mimetype = message.mimetype,
                     originalName = message.originalName,
                     fileName = message.fileName,
-                    size = message.size
+                    size = message.size,
+                    duration = message.duration
                 )
             )
         }
@@ -170,5 +171,6 @@ fun Message.withAttachment(attachment: MessageAttachment): Message = copy(
     originalName = attachment.originalName,
     fileName = attachment.fileName ?: attachment.originalName,
     size = attachment.size,
+    duration = attachment.duration,
     attachments = null
 )

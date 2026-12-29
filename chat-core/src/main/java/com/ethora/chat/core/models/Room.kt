@@ -112,7 +112,15 @@ data class Room(
     /** Backend marked this room end-to-end encrypted. Only acted on when E2EE is enabled. */
     val e2ee: Boolean = false,
     /** For an entry of `ChatConfig.defaultRooms`: the user may leave it. Default false (web F10). */
-    val removable: Boolean? = null
+    val removable: Boolean? = null,
+    /** Unread messages the server reported on GET /chats/my, and when that was. */
+    val apiUnreadCount: Int? = null,
+    val apiUnreadSeededAt: Long? = null,
+    /**
+     * [e2ee] is what the server said in this run of the app. False for a placeholder and for a room
+     * restored from storage, where `e2ee = false` may only mean "not known". Never stored.
+     */
+    @Transient val e2eeKnown: Boolean = false
 )
 
 /**
@@ -138,14 +146,34 @@ data class ApiRoom(
     /** True total; `members` is capped (30) for big public rooms. */
     val usersCnt: Int? = null,
     /** End-to-end encrypted (OMEMO) room, as the backend reports it on GET chats/my. */
-    val e2ee: Boolean? = null
+    val e2ee: Boolean? = null,
+    /** Unread messages for this reader. Untyped: a backend may send anything here. */
+    val unreadCount: com.google.gson.JsonElement? = null,
+    /** The newest message, for the preview in the room list. */
+    val lastMessage: com.google.gson.JsonElement? = null
 )
+
+/** A number of zero or more, else null. */
+internal fun readApiUnreadCount(value: com.google.gson.JsonElement?): Int? =
+    value?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isNumber }?.asDouble
+        ?.takeIf { it.isFinite() && it >= 0 }?.toInt()
+
+/** The preview of `lastMessage`; null without a text. */
+internal fun mapApiLastMessage(value: com.google.gson.JsonElement?): LastMessage? {
+    val json = value?.takeIf { it.isJsonObject }?.asJsonObject ?: return null
+    fun text(key: String) = json.get(key)?.takeIf { it.isJsonPrimitive }?.asString
+    val body = text("body")?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val at = com.ethora.chat.core.xmpp.TimestampUtils.getTimestampFromUnknown(text("createdAt"))
+    return LastMessage(body = body, date = at.takeIf { it > 0 }?.let { java.util.Date(it) })
+}
 
 /**
  * Convenience function to create Room from ApiRoom
  */
 fun createRoomFromApi(apiRoom: ApiRoom, conferenceDomain: String, usersArrayLength: Int = 0): Room {
     val jid = "${apiRoom.name}@$conferenceDomain"
+    val preview = mapApiLastMessage(apiRoom.lastMessage)
+    val unreadCount = readApiUnreadCount(apiRoom.unreadCount)
     return Room(
         id = apiRoom._id ?: apiRoom.name,
         jid = jid,
@@ -167,13 +195,14 @@ fun createRoomFromApi(apiRoom: ApiRoom, conferenceDomain: String, usersArrayLeng
         isAppChat = apiRoom.isAppChat,
         picture = apiRoom.picture,
         updatedAt = apiRoom.updatedAt,
-        lastMessage = null,
-        lastMessageTimestamp = null,
+        lastMessage = preview,
+        lastMessageTimestamp = preview?.date?.time,
         icon = if (apiRoom.picture != null && apiRoom.picture != "none") apiRoom.picture else null,
         composing = null,
         composingList = null,
         lastViewedTimestamp = 0,
         e2ee = apiRoom.e2ee == true,
+        e2eeKnown = true,
         unreadBaselineTimestamp = 0,
         unreadMessages = 0,
         pendingMessages = 0,
@@ -185,6 +214,8 @@ fun createRoomFromApi(apiRoom: ApiRoom, conferenceDomain: String, usersArrayLeng
         historyPreloadState = HistoryPreloadState.IDLE,
         isPlaceholder = false,
         presenceReady = false,
-        muted = apiRoom.muted
+        muted = apiRoom.muted,
+        apiUnreadCount = unreadCount,
+        apiUnreadSeededAt = unreadCount?.let { System.currentTimeMillis() }
     )
 }

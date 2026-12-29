@@ -1,5 +1,7 @@
 package com.ethora.chat.core.call
 
+import com.ethora.chat.core.store.ChatToasts
+
 /**
  * Recognise and parse an incoming-call push notification (web `helpers/callPush.ts`).
  *
@@ -114,15 +116,15 @@ object CallPush {
 
 /** Texts of the incoming-call notification, built from a push payload. */
 object CallPushText {
-    fun title(parsed: ParsedCallPush): String {
-        val what = when {
-            parsed.isGroup -> if (parsed.kind == CallKind.AUDIO) "Incoming group audio call" else "Incoming group video call"
-            parsed.kind == CallKind.AUDIO -> "Incoming audio call"
-            else -> "Incoming video call"
-        }
-        return what
-    }
+    fun title(parsed: ParsedCallPush): String = ChatToasts.tr(incomingTitleKey(parsed.kind, parsed.isGroup))
 
     /** The caller's name, or a neutral label (never a raw chat name). */
-    fun body(parsed: ParsedCallPush): String = parsed.callerName.ifBlank { "Incoming call" }
+    fun body(parsed: ParsedCallPush): String = parsed.callerName.ifBlank { ChatToasts.tr("call.incomingNeutral") }
+
+    /** Caption key of a ringing call. */
+    fun incomingTitleKey(kind: CallKind, isGroup: Boolean): String = when {
+        isGroup -> if (kind == CallKind.AUDIO) "call.incomingGroupAudio" else "call.incomingGroupVideo"
+        kind == CallKind.AUDIO -> "call.incomingAudio"
+        else -> "call.incomingVideo"
+    }
 }

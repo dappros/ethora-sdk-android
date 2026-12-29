@@ -194,6 +194,8 @@ connection is opened. If the user later leaves the chat tab, the shared
 bootstrap socket remains alive until explicit logout or
 `EthoraChatBootstrap.shutdown()`, so `EthoraChatBootstrap.addUnreadListener(...)`
 can keep receiving unread changes while the `Chat` UI is unmounted.
+While the whole app is in the background the socket is closed (pushes take over) and it reopens on return;
+`xmppSettings.keepAliveInBackground = true` keeps it open.
 
 **Config validation:** if `baseUrl` or `xmppSettings` is missing,
 `EthoraChatBootstrap.initialize` aborts immediately, sets
@@ -334,7 +336,7 @@ Current Android `Chat(...)` init order:
 2. `config.userLogin` (if enabled)
 3. `config.jwtLogin` (if enabled)
 4. persisted JWT token
-5. `defaultLogin` placeholder (no built-in email/password UI in SDK)
+5. `defaultLogin`: the built-in email and password form, shown while nobody is signed in
 
 ### JWT login (recommended)
 
@@ -468,6 +470,16 @@ reconnectChat()
 - `eventHandlers`, `onChatEvent`, `onBeforeSend`
 - `customComponents`
 - `initBeforeLoad` — when `true`, the SDK runs the web-parity bootstrap (user fetch → rooms fetch → XMPP connect → private-store sync → per-room history preload) so `useUnread()` reports real counts before the `Chat` composable mounts. Drive it via `EthoraChatProvider` (wrap your app root) or `EthoraChatBootstrap.initializeAsync(context, config)` from `Application.onCreate`.
+- `historyPreload` — `HistoryPreloadConfig(mode, topRooms, concurrency)`: how much history loads before rooms are opened. `STAGED` (default) loads a one-message preview for rooms without one, then a page for the 8 most recently active rooms, 3 at a time; `ALL` does it for every room; `OFF` loads a room when it is opened. The older `xmppSettings.historyQoS.preloadTopKRooms` / `stagedPreload*` names are used where this leaves a value unset. Rooms with cached messages catch up after every reconnect in any mode.
+- `initBeforeLoadAuth` — `InitBeforeLoadAuthConfig(myEndpoint)`: path or URL that returns the signed-in user, `/v1/users/my` by default.
+- `userLookupRoute` — `AUTO` (default), `V1` or `V2`: which endpoint names senders missing from the member list.
+- `trustedEventSenders` — senders (`local@domain` or `local`) allowed to push profile, chat and config updates, on top of the built-in check that the server itself sent them.
+- `disableReadReceipts` — sends and shows no delivered/read receipts. `disableLastRead` (also in `xmppSettings`) — does not sync read markers with the server; unread counts then stay on the device.
+- `enableRoomsRetry` — with `enabled = true` the room list is requested again (up to 10 times, every 7.5 s) until the requested room, or any room, is in it.
+- `clearStoreBeforeInit` — drops everything stored once per process, before sign-in. Data is also dropped when `appId` or `baseUrl` changes, or when a different account signs in; the same account keeps its data.
+- `disableSentLogic` — own messages appear when the server has them, without sending / sent / failed states.
+- `messageTextFilter` — `MessageTextFilterConfig(enabled, filterFunction)`: changes how a message text is shown, not what is stored or sent.
+- `eventHandlers.onMessageRetry` — called when the user retries a failed message.
 - `retryConfig` — `RetryConfig(autoRetry: Boolean = false, maxAttempts: Int = 3)`. Controls whether failed text/media sends are silently retried in the background. **Default is `autoRetry = false`** — failed messages stay in the "Sending failed. Tap to retry or delete." state until the user acts. Manual user-initiated retry via the message context menu is always allowed regardless of this flag. Pass `RetryConfig(autoRetry = true)` to restore the legacy silent-retry behaviour.
 
 ### Color Customization
@@ -534,24 +546,41 @@ val config = ChatConfig(
 )
 ```
 
+### Composer, attachments and voice
+
+- `enableAudio = true` shows the microphone in the composer (off by default). The recording is sent with its length and waveform.
+- `attachments.captionMode` is `inline` by default: the typed text is the caption of the media message. `separate` sends it as its own message.
+- The attach sheet shows the newest photos only when the **host app** declares `READ_MEDIA_IMAGES` (`READ_EXTERNAL_STORAGE` up to Android 12L). Google Play restricts that permission, so the SDK does not add it. The camera, the photo picker and files work without it.
+- Camera shots go through the provider `${applicationId}.ethora.files`, which the SDK manifest declares.
+
+### Room list, profiles and settings
+
+- `disableRoomSwipeActions`, `disableRoomMute`, `disableNewChatButton`, `disableRoomMenu`
+- `hideAppearance`, `hidePushToggle` (settings screen), `hideMemberSendMessageAction` (user profile)
+- `features.report = false` hides reporting; `disableChatInfo.disableRoomMenu`, `disableIconEdit`, `disableMemberTap` (chat profile)
+- `eventHandlers.onThemeChange`, `eventHandlers.onPushNotificationsToggle`
+- `headerLogo`, `headerMenu` (list header), `roomListStyles` (`backgroundColor`, `padding`, `paddingHorizontal`)
+
 ### Fields present but not guaranteed as active behavior
 
 These exist in model/API for parity, but Android behavior may be partial or no-op depending on release:
 
 - `googleLogin`, `customLogin`
 - `chatHeaderBurgerMenu`, `forceSetRoom`, `setRoomJidInPath`
-- `disableRoomMenu`, `disableRoomConfig`, `disableNewChatButton`
-- `customRooms`, `roomListStyles`, `chatRoomStyles`
-- `headerLogo`, `headerMenu`, `headerChatMenu`
+- `disableRoomConfig`
+- `customRooms`
+- `headerChatMenu`
 - `refreshTokens`, `translates`
 - `disableUserCount`, `clearStoreBeforeInit`, `disableSentLogic`, `newArch`, `qrUrl`
-- `secondarySendButton`, `enableRoomsRetry`, `chatHeaderAdditional`
-- `botMessageAutoScroll`, `messageTextFilter`, `whitelistSystemMessage`, `customSystemMessage`
-- `disableTypingIndicator`, `customTypingIndicator`
+- `secondarySendButton`
+- `botMessageAutoScroll`, `whitelistSystemMessage`
 - `blockMessageSendingWhenProcessing`, `disableChatInfo`
 - `useStoreConsoleEnabled`, `messageNotifications`
 
 If you need guaranteed support for one of these parity fields, validate against your target SDK tag/commit and test in your integration.
+
+
+**QR and link entry.** `QrChat.handleUrl(context, url)` remembers the chat of `…?qrChatId=<chat name>`; `useQrCodeChat { roomJid -> … }` hands it over once the chat is on screen.
 
 ## Event and Send Interception
 
@@ -645,6 +674,11 @@ Notes:
   - upload/XMPP failures show an inline warning with Retry/Delete actions
   - uploaded payloads are reused when only the XMPP send step failed
   - app-private pending files are removed after send success, user discard, or logout cleanup
+- **Reconnecting never gives up:** the delay grows from 2 s to 30 s, and a network change or a return to the foreground reconnects at once. A watchdog checks a silent stream every 30 s.
+- **Background:** about a second after the last activity stops, the XMPP stream is closed so the server delivers pushes, and it is reopened on return. An active call or a running upload postpones this. Set `xmppSettings.keepAliveInBackground = true` to keep the stream open.
+- **Text sent while offline** waits up to 20 s for the connection and is then marked as failed. Attachments wait in their own queue, for every room, also after a restart.
+- **Lost session:** when the server rejects the password and refreshing does not help twice in a row, the SDK signs the user out, calls `logout.onAfterLogout` and shows "Session expired" with a Retry button.
+- **Encrypted rooms:** when the member list cannot be loaded completely, the message is marked as failed instead of being sent.
 - **Failed-send behaviour is governed by `RetryConfig`** (see [ChatConfig Reference](#chatconfig-reference)):
   - `autoRetry = false` (default): a failed text or media send is marked permanently failed immediately. The bubble shows "⚠ Sending failed. Tap to retry or delete." and the failure persists across reconnects until the user explicitly retries or deletes. The `Message.sendFailed: Boolean?` flag carries this state.
   - `autoRetry = true`: silent background retries up to `maxAttempts`, with exponential backoff for media. After the limit, the same persistent failed state takes over.

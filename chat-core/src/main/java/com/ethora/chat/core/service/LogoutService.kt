@@ -112,6 +112,7 @@ object LogoutService {
 
         // Capture before the composable teardown clears it.
         val capturedRoom = RoomStore.currentRoom.value
+        val capturedMarker = capturedRoom?.let { RoomStore.resolveReadMarkerOnLeave(it.jid) } ?: 0L
         val capturedClient = synchronized(xmppLock) { xmppClient }
         // Captured now: the push token and session token are cleared below.
         val capturedAuthToken = UserStore.token.value
@@ -124,9 +125,8 @@ object LogoutService {
                 //     so the badge drops immediately without waiting for the network.
                 val flushJob = launch(Dispatchers.IO) {
                     if (capturedClient != null && capturedRoom != null) {
-                        val ts = (capturedRoom.lastViewedTimestamp ?: 0L)
-                            .takeIf { it > 0L } ?: System.currentTimeMillis()
-                        runCatching {
+                        val ts = capturedMarker
+                        if (ts > 0L) runCatching {
                             InitBeforeLoadFlow.writeCurrentTimestamp(capturedClient, capturedRoom.jid, ts)
                             Log.d(TAG, "✅ Flushed read marker on logout room=${capturedRoom.jid} ts=$ts")
                         }.onFailure { e ->
@@ -145,6 +145,8 @@ object LogoutService {
                     RoomStore.clear()
                     MessageStore.clear()
                     PendingMediaSendQueue.clear(deleteLocalFiles = true)
+                    com.ethora.chat.core.xmpp.OutboundSendQueue.clear()
+                    EthoraEvents.reset()
                     ScrollPositionStore.clearAll()
                     ChatLifecycleService.reset()
                     Log.d(TAG, "✅ All stores cleared")
@@ -244,6 +246,20 @@ object LogoutService {
         }
     }
     
+    /**
+     * The XMPP password is gone for good: sign out as the "Log out" item does, tell the host
+     * through `logout.onAfterLogout`, and let the chat show "Session expired".
+     */
+    internal fun performSessionLostLogout() {
+        performLogout {
+            com.ethora.chat.core.xmpp.SessionLoss.setExpired(true)
+            scope.launch {
+                runCatching { ChatStore.getConfig()?.logout?.onAfterLogout?.invoke() }
+                    .onFailure { Log.w(TAG, "onAfterLogout threw", it) }
+            }
+        }
+    }
+
     /**
      * Check if user is logged in
      */

@@ -53,13 +53,14 @@ object EthoraEvents {
         val from = EthoraEventParser.from(carrier)
         val parsed = EthoraEventParser.parse(carrier)
         // The config event is announced by the server domain itself (no local part).
+        val trusted = EthoraEventParser.isTrustedSender(from, ownDomain, ChatStore.getConfig()?.trustedEventSenders)
         if (parsed?.type == com.ethora.chat.core.xmpp.ETHORA_EVENT_CONFIG_UPDATED &&
-            (EthoraEventParser.isTrustedSender(from, ownDomain) || from.equals(ownDomain, ignoreCase = true))
+            (trusted || from.equals(ownDomain, ignoreCase = true))
         ) {
             RemoteAppearance.onConfigUpdatedEvent(parsed.appId, parsed.version)
             return true
         }
-        if (!EthoraEventParser.isTrustedSender(from, ownDomain)) {
+        if (!trusted) {
             android.util.Log.d(TAG, "ignored: untrusted sender")
             return true
         }
@@ -140,6 +141,8 @@ object EthoraEvents {
 
     /** Patches display fields of [user] wherever it is a loaded member. */
     internal fun applyUserToRooms(id: String, user: RoomMember) {
+        applyToSessionUser(id, user)
+        UserDirectory.onProfileChanged(id, user)
         RoomStore.rooms.value.forEach { room ->
             val members = room.members ?: return@forEach
             var changed = false
@@ -150,11 +153,24 @@ object EthoraEvents {
                     id = user.id.ifEmpty { member.id },
                     firstName = user.firstName ?: member.firstName,
                     lastName = user.lastName ?: member.lastName,
-                    description = user.description ?: member.description
+                    description = user.description ?: member.description,
+                    profileImage = user.profileImage ?: member.profileImage
                 )
             }
             if (changed) RoomStore.updateRoom(room.copy(members = next))
         }
+    }
+
+    /** The signed-in user changed their profile on another device. */
+    private fun applyToSessionUser(id: String, fresh: RoomMember) {
+        val me = UserStore.currentUser.value ?: return
+        if (me.xmppUsername?.substringBefore('@') != id) return
+        val next = me.copy(
+            firstName = fresh.firstName ?: me.firstName,
+            lastName = fresh.lastName ?: me.lastName,
+            profileImage = fresh.profileImage?.takeIf { it.isNotBlank() } ?: me.profileImage
+        )
+        if (next != me) UserStore.setUser(next)
     }
 
     // --- chat-meta-updated ----------------------------------------------

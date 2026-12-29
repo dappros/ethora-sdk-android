@@ -68,6 +68,8 @@ android {
     }
 
     testOptions {
+        // The test APK behaves like a current host app (edge to edge, media permissions).
+        targetSdk = 35
         unitTests {
             // Default to returning Java/Kotlin zero-values for any
             // android.* API the SUT touches (the most common one is
@@ -144,9 +146,15 @@ dependencies {
     }
     implementation("org.igniterealtime.smack:smack-android:4.4.7") {
         exclude(group = "xpp3", module = "xpp3")
+        // Old BouncyCastle (via smack-openpgp): the same classes as bcprov-jdk18on,
+        // and a host app does not build with both.
+        exclude(group = "org.bouncycastle", module = "bcprov-jdk15on")
     }
     implementation("org.igniterealtime.smack:smack-android-extensions:4.4.7") {
         exclude(group = "xpp3", module = "xpp3")
+        // Old BouncyCastle (via smack-openpgp): the same classes as bcprov-jdk18on,
+        // and a host app does not build with both.
+        exclude(group = "org.bouncycastle", module = "bcprov-jdk15on")
     }
     implementation("xpp3:xpp3_min:1.1.4c")
 

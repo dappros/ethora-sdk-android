@@ -19,7 +19,11 @@ data class PushSubscriptionPayload(
     /** Reader language (BCP-47) so the server writes pushes in it; null fields are not sent. */
     val language: String? = null,
     /** Install id: the server keeps one token per install. */
-    val deviceId: String? = null
+    val deviceId: String? = null,
+    /** Encrypted pushes: base64 of the device's X25519 public key, its algorithm and its id. */
+    val pushKey: String? = null,
+    val pushKeyAlg: String? = null,
+    val pushKeyId: String? = null
 )
 
 /** Body for `DELETE push/subscription/{appId}`. */

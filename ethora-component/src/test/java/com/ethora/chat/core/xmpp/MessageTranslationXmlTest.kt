@@ -62,9 +62,9 @@ class MessageTranslationXmlTest {
     }
 
     @Test
-    fun `malformed translations give null instead of throwing`() {
+    fun `malformed translations give an empty map instead of throwing`() {
         val xml = groupchat("Hi", translations = """<translations value="{not json"/>""")
-        assertNull(MessageTranslationXml.parseTranslations(xml))
+        assertEquals(emptyMap<String, Any>(), MessageTranslationXml.parseTranslations(xml))
     }
 
     @Test

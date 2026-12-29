@@ -4,9 +4,11 @@ package com.ethora.chat.core.config
  * Optional features that depend on backend routes not every deployment serves (web `features`).
  *
  * @param userBlock Shows "Block user" and enables the `/v1/chats/blocked` calls. Default false.
+ * @param report "Report" on chats. Null keeps it shown; false hides it everywhere.
  */
 data class FeaturesConfig(
-    val userBlock: Boolean = false
+    val userBlock: Boolean = false,
+    val report: Boolean? = null
 )
 
 /** Web `AccountBlockedInfo`: the API refused the signed-in account (F7). */

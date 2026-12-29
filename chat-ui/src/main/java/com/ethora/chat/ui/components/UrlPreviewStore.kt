@@ -47,10 +47,9 @@ object UrlPreviewStore {
             }
         }
 
-        val title = findMeta(html, "og:title") ?: findTag(html, "title")
-        val description = findMeta(html, "og:description")
-            ?: findMeta(html, "description")
-        val image = findMeta(html, "og:image")
+        val title = decodeEntities(findMeta(html, "og:title") ?: findTag(html, "title"))
+        val description = decodeEntities(findMeta(html, "og:description") ?: findMeta(html, "description"))
+        val image = decodeEntities(findMeta(html, "og:image"))
         return UrlPreviewData(
             url = normalized,
             title = title,
@@ -59,6 +58,10 @@ object UrlPreviewStore {
             host = safeHost(normalized)
         )
     }
+
+    /** `&amp;` and other entities to characters. */
+    private fun decodeEntities(value: String?): String? =
+        value?.let { android.text.Html.fromHtml(it, android.text.Html.FROM_HTML_MODE_LEGACY).toString().trim() }
 
     private fun findMeta(html: String, property: String): String? {
         val pattern = Pattern.compile(

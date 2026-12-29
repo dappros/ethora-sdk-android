@@ -2,6 +2,7 @@ package com.ethora.chat.ui.components
 
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performClick
@@ -52,8 +53,8 @@ class ChatInputTest {
         // semantic anchor — IDs aren't set on Material3 OutlinedTextField
         // children by default. If/when we add testTags in source, swap
         // these to onNodeWithTag for better resilience.
-        composeTestRule.onNodeWithText("Type a message...").assertIsDisplayed()
-        composeTestRule.onNodeWithText("Type a message...").performTextInput("hello")
+        composeTestRule.onNodeWithText("Type message").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Type message").performTextInput("hello")
 
         // The send button only switches from the disabled IconButton to
         // the active FloatingActionButton once the field is non-blank
@@ -103,7 +104,8 @@ class ChatInputTest {
         // Edit mode should show the existing message text inside the
         // input on first render (ChatInput.kt:53 + LaunchedEffect at
         // line 86) and the placeholder switches to "Edit message...".
-        composeTestRule.onNodeWithText("previously typed").assertIsDisplayed()
+        // The banner above repeats the original text, so look inside the field.
+        composeTestRule.onNodeWithTag(ChatInputTestTags.INPUT_FIELD).assertTextContains("previously typed")
         // Placeholder is hidden once text is present, so we don't
         // assert it here — but if the prefill regresses (text is empty
         // on first render), the placeholder reappears and the
@@ -143,7 +145,7 @@ class ChatInputTest {
         // to scope the search, then perform a click on the close icon.
         // If the host renames the cancel control, update both this
         // anchor and the source.
-        composeTestRule.onNodeWithContentDescription("Cancel reply").performClick()
+        composeTestRule.onNodeWithContentDescription("Cancel").performClick()
         assert(replyCancelFired) { "Expected onReplyCancel to fire when reply preview cancel is tapped" }
     }
 }

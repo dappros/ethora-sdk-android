@@ -9,6 +9,7 @@ import com.google.gson.JsonObject
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody
+import okio.buffer
 import okhttp3.RequestBody.Companion.toRequestBody
 import retrofit2.Response
 import retrofit2.http.*
@@ -310,7 +311,9 @@ object AuthAPIHelper {
         baseUrl: String = ChatStore.getEffectiveBaseUrl(),
         chatName: String? = null,
         /** The file is ciphertext sealed by the caller (E2EE room): the backend stores it verbatim. */
-        clientEncrypted: Boolean = false
+        clientEncrypted: Boolean = false,
+        /** Fraction of the file sent so far, 0..1. */
+        onProgress: ((Float) -> Unit)? = null
     ): FileUploadResult? {
         val encryptedFlag: RequestBody? = if (clientEncrypted) "true".toRequestBody("text/plain".toMediaType()) else null
         // uploads.endpoint: legacy never calls the secure route, secure never falls back (C3).
@@ -321,7 +324,7 @@ object AuthAPIHelper {
         ) {
             val secureUrl = secureUploadUrl(baseUrl)
             val chatNameBody = chatName.toRequestBody("text/plain".toMediaType())
-            when (val attempt = attemptUpload(file, mimeType, token, baseUrl) { api, authHeader, part ->
+            when (val attempt = attemptUpload(file, mimeType, token, baseUrl, onProgress) { api, authHeader, part ->
                 api.uploadFileSecure(secureUrl, authHeader, "*/*", part, chatNameBody, encryptedFlag)
             }) {
                 is UploadAttempt.Done -> return attempt.result
@@ -339,7 +342,7 @@ object AuthAPIHelper {
                 }
             }
         }
-        return when (val attempt = attemptUpload(file, mimeType, token, baseUrl) { api, authHeader, part ->
+        return when (val attempt = attemptUpload(file, mimeType, token, baseUrl, onProgress) { api, authHeader, part ->
             api.uploadFile(authHeader, "*/*", part, encryptedFlag)
         }) {
             is UploadAttempt.Done -> attempt.result
@@ -375,6 +378,7 @@ object AuthAPIHelper {
         mimeType: String,
         token: String,
         baseUrl: String,
+        onProgress: ((Float) -> Unit)?,
         send: suspend (AuthAPI, String, MultipartBody.Part) -> Response<JsonObject>
     ): UploadAttempt {
         return try {
@@ -387,7 +391,7 @@ object AuthAPIHelper {
             val multipartBody = MultipartBody.Part.createFormData(
                 "files",
                 file.name,
-                requestFile
+                if (onProgress != null) ProgressRequestBody(requestFile, onProgress) else requestFile
             )
 
             fun buildAuthHeaders(rawToken: String): LinkedHashSet<String> {
@@ -522,5 +526,29 @@ object AuthAPIHelper {
             android.util.Log.e("AuthAPIHelper", "toFileUploadResult failed", e)
             null
         }
+    }
+}
+
+/** Reports how much of [body] has been handed to the network. */
+private class ProgressRequestBody(
+    private val body: RequestBody,
+    private val onProgress: (Float) -> Unit
+) : RequestBody() {
+    override fun contentType() = body.contentType()
+    override fun contentLength() = body.contentLength()
+
+    override fun writeTo(sink: okio.BufferedSink) {
+        val total = contentLength().coerceAtLeast(1L)
+        var sent = 0L
+        val counting = object : okio.ForwardingSink(sink) {
+            override fun write(source: okio.Buffer, byteCount: Long) {
+                super.write(source, byteCount)
+                sent += byteCount
+                onProgress(sent.toFloat() / total)
+            }
+        }
+        val out = counting.buffer()
+        body.writeTo(out)
+        out.flush()
     }
 }

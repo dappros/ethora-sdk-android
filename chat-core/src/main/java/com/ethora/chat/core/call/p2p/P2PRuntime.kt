@@ -7,6 +7,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -26,6 +29,15 @@ object P2PRuntime {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val lock = Any()
     private var active: Active? = null
+        set(value) {
+            field = value
+            _controller.value = value?.controller
+        }
+
+    private val _controller = MutableStateFlow<P2PCallController?>(null)
+
+    /** The controller of the current call, for the strip and the ongoing-call notification. */
+    val controller: StateFlow<P2PCallController?> = _controller.asStateFlow()
     private var pendingRelease: Job? = null
 
     /**

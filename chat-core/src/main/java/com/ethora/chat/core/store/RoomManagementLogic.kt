@@ -1,6 +1,8 @@
 package com.ethora.chat.core.store
 
+import com.ethora.chat.core.config.ChatConfig
 import com.ethora.chat.core.models.Room
+import com.ethora.chat.core.models.RoomMember
 import com.ethora.chat.core.models.RoomType
 import com.ethora.chat.core.networking.PublicChat
 import com.ethora.chat.core.networking.PublicChatsPage
@@ -60,6 +62,47 @@ object RoomManagementLogic {
 
     /** Report is offered to everyone but the room's moderators (web F14). */
     fun canReport(room: Room?): Boolean = !isModerator(room)
+
+    /** [canReport], unless the host switched reports off (`features.report = false`). */
+    fun showReport(room: Room?, config: ChatConfig?): Boolean = canReport(room) && config?.features?.report != false
+
+    /** Someone already in this 1:1 chat, whichever form of the username either side uses. */
+    fun privateRoomWith(rooms: List<Room>, peer: String, e2ee: Boolean = false): Room? {
+        val key = BlockedUsers.keyOf(peer)
+        if (key.isEmpty()) return null
+        val self = BlockedUsers.keyOf(UserStore.currentUser.value?.xmppUsername)
+        return rooms.firstOrNull { room ->
+            room.type == RoomType.PRIVATE && room.e2ee == e2ee &&
+                room.members.orEmpty().any { BlockedUsers.keyOf(it.xmppUsername) == key && key != self }
+        }
+    }
+
+    /** The picture is changed by the owner side of a chat; a plain participant only looks (RN `canEditIcon`). */
+    fun canEditIcon(room: Room, config: ChatConfig?): Boolean =
+        config?.disableChatInfo?.disableIconEdit != true && config?.disableRoomConfig != true &&
+            room.type != RoomType.PRIVATE && !room.role.isNullOrBlank() && room.role !in setOf("participant", "none", "visitor")
+
+    /** A moderator removes anyone but themselves, in any chat that is not 1:1. */
+    fun canRemoveMember(room: Room, member: RoomMember, selfXmppUsername: String?): Boolean =
+        isModerator(room) && room.type != RoomType.PRIVATE && !member.xmppUsername.isNullOrBlank() &&
+            member.xmppUsername.substringBefore('@') != selfXmppUsername.orEmpty().substringBefore('@')
+
+    /** What a member is called: first and last name, else the display name, else null. */
+    fun memberName(member: RoomMember): String? =
+        "${member.firstName.orEmpty()} ${member.lastName.orEmpty()}".trim().ifEmpty { member.name.orEmpty().trim() }.ifEmpty { null }
+
+    /** People count under a chat's name: a 1:1 chat never shows more than two. */
+    fun memberCount(room: Room, loaded: Int = 0): Int {
+        val count = maxOf(room.usersCnt, room.members?.size ?: 0, loaded)
+        return if (room.type == RoomType.PRIVATE) minOf(count, 2) else count
+    }
+
+    /** Badge text; null when there is nothing unread. */
+    fun unreadLabel(room: Room): String? = when {
+        room.unreadMessages <= 0 -> null
+        room.unreadCapped -> "${room.unreadMessages}+"
+        else -> room.unreadMessages.toString()
+    }
 
     /** Delete chat and edit name/description: moderators of non-private rooms (web F14/F15). */
     fun canManageRoom(room: Room?, roomConfigDisabled: Boolean): Boolean =

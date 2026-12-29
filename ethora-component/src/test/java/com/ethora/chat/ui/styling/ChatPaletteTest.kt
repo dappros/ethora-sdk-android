@@ -7,7 +7,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class ChatDarkPaletteTest {
+class ChatPaletteTest {
     private fun contrast(a: Color, b: Color): Double {
         val hi = maxOf(a.luminance(), b.luminance()).toDouble()
         val lo = minOf(a.luminance(), b.luminance()).toDouble()
@@ -23,8 +23,8 @@ class ChatDarkPaletteTest {
 
     @Test
     fun `text tokens clear WCAG AA on every dark surface they render on`() {
-        val surfaces = listOf(ChatDarkPalette.ChatBg, ChatDarkPalette.Bg, ChatDarkPalette.BgSubtle, ChatDarkPalette.BgHover)
-        val texts = listOf(ChatDarkPalette.Text, ChatDarkPalette.TextSecondary, ChatDarkPalette.TextMuted)
+        val surfaces = with(ChatPalette.Dark) { listOf(chatBackground, surface, surfaceSecondary, messageBackground) }
+        val texts = with(ChatPalette.Dark) { listOf(text, textSecondary) }
         for (surface in surfaces) {
             for (text in texts) {
                 assertTrue("contrast below 4.5 for $text on $surface", contrast(text, surface) >= 4.5)
@@ -48,9 +48,27 @@ class ChatDarkPaletteTest {
     }
 
     @Test
-    fun `default primary is lifted in dark the way web lifts it`() {
-        // web: tintColor('#0052CD', 0.2) = #3375D7
-        assertRgb(0xFF3375D7, darkChatColorScheme(null).primary)
+    fun `defaults are the React Native dark and light primaries`() {
+        assertRgb(0xFF4C8DFF, darkChatColorScheme(null).primary)
+        assertRgb(0xFF0052CD, lightChatColorScheme(null).primary)
+    }
+
+    @Test
+    fun `a host primary without a dark variant is lifted in dark`() {
+        val colors = com.ethora.chat.core.config.ChatColors(primary = "#0052CD", secondary = "#F3F6FC")
+        assertRgb(0xFF3375D7, darkChatColorScheme(colors).primary)
+    }
+
+    @Test
+    fun `accents follow the host primary and bubble overrides win`() {
+        val colors = com.ethora.chat.core.config.ChatColors(
+            primary = "#112233", secondary = "#F3F6FC", ownMessageBackground = "#445566"
+        )
+        val palette = resolvePalette(colors, resolveOverrides(null, null, colors, false), darkTheme = false)
+        assertRgb(0xFF112233, palette.icon)
+        assertRgb(0xFF112233, palette.senderName)
+        assertRgb(0xFF445566, palette.messageBackgroundUser)
+        assertRgb(0xFFFFFFFF, palette.messageBackground)
     }
 
     @Test

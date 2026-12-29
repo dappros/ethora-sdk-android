@@ -88,7 +88,7 @@ data class ChatConfig(
     val botMessageAutoScroll: Boolean? = null,
     val messageTextFilter: MessageTextFilterConfig? = null,
     val whitelistSystemMessage: List<String>? = null,
-    val customSystemMessage: ((com.ethora.chat.core.models.MessageProps) -> Unit)? = null,
+    val customSystemMessage: (@androidx.compose.runtime.Composable (com.ethora.chat.core.models.MessageProps) -> Unit)? = null,
 
     // Typing Indicator
     val disableTypingIndicator: Boolean? = null,
@@ -174,7 +174,27 @@ data class ChatConfig(
     // Server-published visual config, applied live.
     val remoteAppearance: RemoteAppearanceConfig? = null,
     // Scheduled calls (booking). On whenever video calls are on, unless enabled = false.
-    val scheduledCalls: ScheduledCallsConfig? = null
+    val scheduledCalls: ScheduledCallsConfig? = null,
+    // Voice messages: the microphone in the composer. Off by default (RN `enableAudio`).
+    val enableAudio: Boolean? = null,
+    /** Hides the appearance (light / dark / system) choice in settings; the host's colorScheme then always wins. */
+    val hideAppearance: Boolean? = null,
+    /** Hides the push notifications switch in settings (shown while `pushNotifications` is enabled). */
+    val hidePushToggle: Boolean? = null,
+    /** Hides "Message" on the profile of another user. */
+    val hideMemberSendMessageAction: Boolean? = null,
+    /** Background history preload of the room list. */
+    val historyPreload: HistoryPreloadConfig? = null,
+    /** How the stored session is checked on start. */
+    val initBeforeLoadAuth: InitBeforeLoadAuthConfig? = null,
+    /** Route that resolves unknown message senders. Default: v1, then v2. */
+    val userLookupRoute: UserLookupRoute? = null,
+    /** Who may push server events, as `local@domain` or `local`. Default: any account of the own XMPP domain. */
+    val trustedEventSenders: List<String>? = null,
+    /** Sends neither delivery receipts nor read markers, so others see no "delivered" or "seen". */
+    val disableReadReceipts: Boolean? = null,
+    /** Does not sync read positions with the server, so they stay on this device. */
+    val disableLastRead: Boolean? = null,
 ) {
     /**
      * Builder class for creating ChatConfig instances
@@ -182,6 +202,11 @@ data class ChatConfig(
     class Builder {
         private var disableHeader: Boolean? = null
         private var disableMedia: Boolean? = null
+        private var enableAudio: Boolean? = null
+        private var hideAppearance: Boolean? = null
+        private var hidePushToggle: Boolean? = null
+        private var hideMemberSendMessageAction: Boolean? = null
+        private var features: FeaturesConfig? = null
         private var attachments: AttachmentsConfig = AttachmentsConfig()
         private var colors: ChatColors? = null
         private var typography: ChatTypographyConfig? = null
@@ -228,7 +253,7 @@ data class ChatConfig(
         private var botMessageAutoScroll: Boolean? = null
         private var messageTextFilter: MessageTextFilterConfig? = null
         private var whitelistSystemMessage: List<String>? = null
-        private var customSystemMessage: ((com.ethora.chat.core.models.MessageProps) -> Unit)? = null
+        private var customSystemMessage: (@androidx.compose.runtime.Composable (com.ethora.chat.core.models.MessageProps) -> Unit)? = null
         private var disableTypingIndicator: Boolean? = null
         private var customTypingIndicator: CustomTypingIndicatorConfig? = null
         private var blockMessageSendingWhenProcessing: BlockMessageSendingConfig? = null
@@ -260,9 +285,27 @@ data class ChatConfig(
         private var logout: LogoutConfig? = null
         private var videoCalls: VideoCallsConfig? = null
         private var e2ee: E2eeConfig? = null
+        private var historyPreload: HistoryPreloadConfig? = null
+        private var initBeforeLoadAuth: InitBeforeLoadAuthConfig? = null
+        private var userLookupRoute: UserLookupRoute? = null
+        private var trustedEventSenders: List<String>? = null
+        private var disableReadReceipts: Boolean? = null
+        private var disableLastRead: Boolean? = null
+        private var disableUserBlock: Boolean? = null
+        private var disableSuspendedPeers: Boolean? = null
+        private var onAccountBlocked: ((AccountBlockedInfo) -> Unit)? = null
+        private var uploads: UploadsConfig? = null
+        private var remoteAppearance: RemoteAppearanceConfig? = null
+        private var scheduledCalls: ScheduledCallsConfig? = null
+        private var retryConfig: RetryConfig = RetryConfig()
 
         fun disableHeader(value: Boolean) = apply { this.disableHeader = value }
         fun disableMedia(value: Boolean) = apply { this.disableMedia = value }
+        fun enableAudio(value: Boolean) = apply { this.enableAudio = value }
+        fun hideAppearance(value: Boolean) = apply { this.hideAppearance = value }
+        fun hidePushToggle(value: Boolean) = apply { this.hidePushToggle = value }
+        fun hideMemberSendMessageAction(value: Boolean) = apply { this.hideMemberSendMessageAction = value }
+        fun features(value: FeaturesConfig) = apply { this.features = value }
         fun colors(value: ChatColors) = apply { this.colors = value }
         fun typography(value: ChatTypographyConfig) = apply { this.typography = value }
         fun forceDarkTheme(value: Boolean?) = apply { this.forceDarkTheme = value }
@@ -308,7 +351,7 @@ data class ChatConfig(
         fun botMessageAutoScroll(value: Boolean) = apply { this.botMessageAutoScroll = value }
         fun messageTextFilter(value: MessageTextFilterConfig) = apply { this.messageTextFilter = value }
         fun whitelistSystemMessage(value: List<String>) = apply { this.whitelistSystemMessage = value }
-        fun customSystemMessage(value: (com.ethora.chat.core.models.MessageProps) -> Unit) = apply { this.customSystemMessage = value }
+        fun customSystemMessage(value: @androidx.compose.runtime.Composable (com.ethora.chat.core.models.MessageProps) -> Unit) = apply { this.customSystemMessage = value }
         fun disableTypingIndicator(value: Boolean) = apply { this.disableTypingIndicator = value }
         fun customTypingIndicator(value: CustomTypingIndicatorConfig) = apply { this.customTypingIndicator = value }
         fun blockMessageSendingWhenProcessing(value: BlockMessageSendingConfig) = apply { this.blockMessageSendingWhenProcessing = value }
@@ -334,10 +377,28 @@ data class ChatConfig(
         fun logout(value: LogoutConfig) = apply { this.logout = value }
         fun videoCalls(value: VideoCallsConfig) = apply { this.videoCalls = value }
         fun e2ee(value: E2eeConfig) = apply { this.e2ee = value }
+        fun historyPreload(value: HistoryPreloadConfig) = apply { this.historyPreload = value }
+        fun initBeforeLoadAuth(value: InitBeforeLoadAuthConfig) = apply { this.initBeforeLoadAuth = value }
+        fun userLookupRoute(value: UserLookupRoute) = apply { this.userLookupRoute = value }
+        fun trustedEventSenders(value: List<String>) = apply { this.trustedEventSenders = value }
+        fun disableReadReceipts(value: Boolean) = apply { this.disableReadReceipts = value }
+        fun disableLastRead(value: Boolean) = apply { this.disableLastRead = value }
+        fun disableUserBlock(value: Boolean) = apply { this.disableUserBlock = value }
+        fun disableSuspendedPeers(value: Boolean) = apply { this.disableSuspendedPeers = value }
+        fun onAccountBlocked(value: (AccountBlockedInfo) -> Unit) = apply { this.onAccountBlocked = value }
+        fun uploads(value: UploadsConfig) = apply { this.uploads = value }
+        fun remoteAppearance(value: RemoteAppearanceConfig) = apply { this.remoteAppearance = value }
+        fun scheduledCalls(value: ScheduledCallsConfig) = apply { this.scheduledCalls = value }
+        fun retryConfig(value: RetryConfig) = apply { this.retryConfig = value }
 
         fun build() = ChatConfig(
             disableHeader = disableHeader,
             disableMedia = disableMedia,
+            enableAudio = enableAudio,
+            hideAppearance = hideAppearance,
+            hidePushToggle = hidePushToggle,
+            hideMemberSendMessageAction = hideMemberSendMessageAction,
+            features = features,
             colors = colors,
             typography = typography,
             forceDarkTheme = forceDarkTheme,
@@ -411,7 +472,20 @@ data class ChatConfig(
             settings = settings,
             logout = logout,
             videoCalls = videoCalls,
-            e2ee = e2ee
+            e2ee = e2ee,
+            historyPreload = historyPreload,
+            initBeforeLoadAuth = initBeforeLoadAuth,
+            userLookupRoute = userLookupRoute,
+            trustedEventSenders = trustedEventSenders,
+            disableReadReceipts = disableReadReceipts,
+            disableLastRead = disableLastRead,
+            disableUserBlock = disableUserBlock,
+            disableSuspendedPeers = disableSuspendedPeers,
+            onAccountBlocked = onAccountBlocked,
+            uploads = uploads,
+            remoteAppearance = remoteAppearance,
+            scheduledCalls = scheduledCalls,
+            retryConfig = retryConfig
         )
     }
 

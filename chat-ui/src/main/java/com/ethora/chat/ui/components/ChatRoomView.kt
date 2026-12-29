@@ -45,7 +45,10 @@ import com.ethora.chat.core.models.Room
 import com.ethora.chat.core.models.withAttachment
 import com.ethora.chat.ui.call.CallHeaderButtons
 import com.ethora.chat.core.models.MessageActionsProps
+import com.ethora.chat.core.models.CustomScrollableAreaProps
+import com.ethora.chat.core.models.DecoratedMessage
 import com.ethora.chat.core.models.MessageProps
+import com.ethora.chat.core.models.ScrollControllerAPI
 import com.ethora.chat.core.models.SendInputProps
 import com.ethora.chat.core.store.ChatConnectionStatus
 import com.ethora.chat.core.store.ConnectionStore
@@ -55,6 +58,7 @@ import com.ethora.chat.core.store.UserStore
 import com.ethora.chat.core.xmpp.XMPPClient
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.foundation.shape.RoundedCornerShape
+import com.ethora.chat.core.config.TypingIndicatorPosition
 import com.ethora.chat.core.config.isMessageSearchEnabled
 import com.ethora.chat.core.store.JumpRequestStore
 import com.ethora.chat.core.store.PendingJumpPreview
@@ -108,11 +112,16 @@ fun ChatRoomView(
     onOpenRoom: ((Room) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
+    val config by com.ethora.chat.core.store.ChatStore.config.collectAsState()
     val viewModel = remember(room.jid, xmppClient) { ChatRoomViewModel(room, xmppClient) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val allRoomMessages by viewModel.messages.collectAsState()
     // Main list: thread-only replies are shown in their thread instead (web MessageList filter).
-    val messages = remember(allRoomMessages) { allRoomMessages.filter(ThreadSupport::isMainListMessage) }
+    val chatMessages = remember(allRoomMessages) { allRoomMessages.filter(ThreadSupport::isMainListMessage) }
+    // Set while the reader is scrolled up: the newest message they had by then. What arrives later
+    // gets a "New messages" line of its own.
+    var seenUpTo by remember(room.jid) { mutableStateOf<Long?>(null) }
+    val messages = remember(chatMessages, seenUpTo) { withLocalDivider(chatMessages, seenUpTo) }
     val isLoading by viewModel.isLoading.collectAsState()
     val currentUser by UserStore.currentUser.collectAsState()
     val isLoadingMore by viewModel.isLoadingMore.collectAsState()
@@ -157,8 +166,7 @@ fun ChatRoomView(
             // See `RoomStore.resolveReadMarkerOnLeave` for why "now()" was
             // destructive for host apps reading unread from outside the
             // `Chat` composable.
-            val ts = com.ethora.chat.core.store.RoomStore.resolveReadMarkerOnLeave(room.jid)
-            com.ethora.chat.core.store.RoomStore.setLastViewedTimestamp(room.jid, ts)
+            val ts = com.ethora.chat.core.store.RoomStore.markRoomLeft(room.jid)
             // `disposeScope` from rememberCoroutineScope() is cancelled in the
             // same tick as the composable disposal, so a suspending XMPP send
             // launched here usually loses the race. Route through the SDK's
@@ -230,8 +238,7 @@ fun ChatRoomView(
                     // v1.0.40: resolve to latest known message timestamp
                     // (or keep existing) instead of now(); see
                     // `RoomStore.resolveReadMarkerOnLeave` rationale.
-                    val ts = com.ethora.chat.core.store.RoomStore.resolveReadMarkerOnLeave(room.jid)
-                    com.ethora.chat.core.store.RoomStore.setLastViewedTimestamp(room.jid, ts)
+                    val ts = com.ethora.chat.core.store.RoomStore.markRoomLeft(room.jid)
                     com.ethora.chat.core.store.RoomStore.setCurrentRoom(null)
                     com.ethora.chat.core.store.InitBeforeLoadFlow.writeCurrentTimestampAsync(
                         xmppClient, room.jid, ts
@@ -247,13 +254,14 @@ fun ChatRoomView(
     // ---- Read marker out (web MessageList flushMarkRead) ----
     // While the user is actively viewing the room, publish the newest message as
     // displayed, but only when someone else sent it. Debounced 1 s like web.
-    val latestFromOtherId = messages.lastOrNull()
+    val latestFromOtherId = chatMessages.lastOrNull()
         ?.takeIf { !isMessageFromCurrentUser(it, viewModel.currentUserXmppUsername, viewModel.currentUserId) }
         ?.id
     val lastSentDisplayedMarker = remember(room.jid) { mutableStateOf<String?>(null) }
-    LaunchedEffect(room.jid, isActivelyViewed, latestFromOtherId) {
+    LaunchedEffect(room.jid, isActivelyViewed, latestFromOtherId, seenUpTo == null) {
         val markerId = latestFromOtherId ?: return@LaunchedEffect
-        if (!isActivelyViewed || lastSentDisplayedMarker.value == markerId) return@LaunchedEffect
+        // Scrolled up: the newest message has not been seen yet.
+        if (!isActivelyViewed || seenUpTo != null || lastSentDisplayedMarker.value == markerId) return@LaunchedEffect
         kotlinx.coroutines.delay(1_000)
         lastSentDisplayedMarker.value = markerId
         xmppClient?.sendDisplayedMarkerStanza(markerId, room.jid)
@@ -263,32 +271,19 @@ fun ChatRoomView(
     // Watermarks come from RoomStore: the `room` argument can be a stale snapshot.
     val storeRooms by com.ethora.chat.core.store.RoomStore.rooms.collectAsState()
     val lastDisplayedByUser = storeRooms.firstOrNull { it.jid == room.jid }?.lastDisplayedByUser
-    val messageIndexById = remember(messages) {
-        HashMap<String, Int>(messages.size * 2).also { index ->
-            messages.forEachIndexed { i, m -> index[m.id] = i }
+    val messageIndexById = remember(allRoomMessages) {
+        HashMap<String, Int>(allRoomMessages.size * 2).also { index ->
+            allRoomMessages.forEachIndexed { i, m -> index[m.id] = i }
         }
     }
 
     // Coroutine scope for scroll animations
     val coroutineScope = rememberCoroutineScope()
     
-    // Clipboard manager
-    val clipboardManager = LocalClipboardManager.current
-    
-    // State for file preview dialog
-    var previewMessage by remember { mutableStateOf<com.ethora.chat.core.models.Message?>(null) }
-    // Album viewer: the image attachments of the tapped message and the starting one.
-    var previewAlbumUrls by remember { mutableStateOf<List<String>?>(null) }
-    var previewAlbumIndex by remember { mutableStateOf(0) }
-    
-    // State for context menu (tap position + message bounds in root coords for placement)
-    var contextMenuMessage by remember { mutableStateOf<com.ethora.chat.core.models.Message?>(null) }
-    var contextMenuTap by remember { mutableStateOf(Pair(0f, 0f)) }
-    var contextMenuBounds by remember { mutableStateOf(Pair(0f, 0f) to Pair(0f, 0f)) }
-    // Messages area box position/size in root (for overlay positioning in same coordinate system)
-    var messagesBoxOrigin by remember { mutableStateOf(Pair(0f, 0f)) }
-    var messagesBoxSize by remember { mutableStateOf(Pair(0f, 0f)) }
-    
+    // The file on screen, as a message that holds just that file.
+    var openedFile by remember(room.jid) { mutableStateOf<com.ethora.chat.core.models.Message?>(null) }
+    val menu = remember(room.jid) { MessageMenuState() }
+
     // State for edit mode
     var editMessageId by remember { mutableStateOf<String?>(null) }
     var editMessageText by remember { mutableStateOf("") }
@@ -296,22 +291,12 @@ fun ChatRoomView(
     // State for chat info screen
     var showChatInfo by remember { mutableStateOf(false) }
     
-    // State for replying
-    var replyingToMessage by remember { mutableStateOf<com.ethora.chat.core.models.Message?>(null) }
-
     // Open thread (web ThreadWrapper). Set by Reply, the quote, or the reply count pill.
     var openThread by remember(room.jid) { mutableStateOf<ThreadTarget?>(null) }
 
     // State for delete confirmation (like web: modal before delete)
     var deleteConfirmMessageId by remember { mutableStateOf<String?>(null) }
 
-    // Dismiss context menu on back press
-    BackHandler(enabled = contextMenuMessage != null) {
-        contextMenuMessage = null
-        contextMenuTap = Pair(0f, 0f)
-        contextMenuBounds = Pair(0f, 0f) to Pair(0f, 0f)
-    }
-    
     // Selected user for profile view
     val selectedUser by UserStore.selectedUser.collectAsState()
     // Suspended peers (web F6): a 1:1 with a suspended account has no composer and no calls.
@@ -369,7 +354,6 @@ fun ChatRoomView(
     // Web's equivalent: `isUserScrolledUp.current = distanceFromBottom > 150`.
     val isNearBottom by remember {
         derivedStateOf {
-            if (messages.isEmpty()) return@derivedStateOf true
             val totalCount = listState.layoutInfo.totalItemsCount
             if (totalCount == 0) return@derivedStateOf true
             val lastVisibleIdx = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
@@ -425,6 +409,14 @@ fun ChatRoomView(
     // were pinned, canScrollForward is still false and we re-pin.
     var initialAutoScrollDone by remember(room.jid) { mutableStateOf(false) }
 
+    // Scrolled up: what arrives below stays unread if the reader leaves from here.
+    LaunchedEffect(room.jid, isNearBottom, initialAutoScrollDone) {
+        val seen = if (isNearBottom || !initialAutoScrollDone || jumpWindow != null) null
+        else com.ethora.chat.core.store.ReadMarkers.newestAcked(chatMessages)
+        seenUpTo = seen
+        RoomStore.setReadBoundary(room.jid, seen)
+    }
+
     // ---- Jump to message: scroll to the target, flash it, page the window at its edges ----
     LaunchedEffect(jumpTarget, messages) {
         val target = jumpTarget ?: return@LaunchedEffect
@@ -446,7 +438,7 @@ fun ChatRoomView(
             .collect { (first, last) ->
                 if (viewModel.jumpWindow.value == null) return@collect
                 if (first <= 3) viewModel.loadOlderInWindow()
-                val count = viewModel.messages.value.size
+                val count = listState.layoutInfo.totalItemsCount
                 if (count > 0 && last >= count - 4) viewModel.loadNewerInWindow()
             }
     }
@@ -510,7 +502,7 @@ fun ChatRoomView(
             newTailId == previousTailId -> 0
             else -> {
                 val idx = messages.indexOfLast { it.id == previousTailId }
-                if (idx >= 0) messages.size - 1 - idx
+                if (idx >= 0) messages.drop(idx + 1).count { !it.isDivider() }
                 else (messages.size - lastMessageCount).coerceAtLeast(0)
             }
         }
@@ -553,29 +545,7 @@ fun ChatRoomView(
         }
     }
 
-    // Keyboard-aware auto-scroll: when the IME opens, pin the list to the bottom
-    // so the newest message is visible above the keyboard. Matches web's onFocus scroll.
-    val density = LocalDensity.current
-    val imeBottom = WindowInsets.ime.getBottom(density)
-    val isImeVisible = imeBottom > 0
-    var wasImeVisible by remember { mutableStateOf(isImeVisible) }
-    LaunchedEffect(isImeVisible, messages.size) {
-        if (isImeVisible && !wasImeVisible && messages.isNotEmpty()) {
-            val isAtBottomNow = !listState.canScrollForward
-            // Use totalItemsCount so the trailing typing-indicator item is accounted for.
-            val total = listState.layoutInfo.totalItemsCount
-            val nearBottom = isAtBottomNow ||
-                listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.let {
-                    total > 0 && it >= total - 3
-                } == true
-            if (nearBottom) {
-                // Small delay lets the list re-layout after the IME insets apply.
-                kotlinx.coroutines.delay(50)
-                scrollToTrueBottom(animate = true)
-            }
-        }
-        wasImeVisible = isImeVisible
-    }
+    KeepBottomInPlace(listState)
 
     // ---- Auto-scroll when the typing indicator appears ----
     //
@@ -607,33 +577,11 @@ fun ChatRoomView(
         hadComposingUsers = nowComposing
     }
 
-    // Restore scroll position after loading older messages (avoid jumps).
-    // If the user manually scrolled forward (toward newer messages) while the
-    // older-message fetch was in flight, firstVisibleItemIndex will be well
-    // past the anchor — pulling them back at that point is the bug that
-    // throws them to the top after a "scroll up, then quickly scroll down"
-    // gesture, and also the bug that lands a freshly-opened chat at the top
-    // instead of the bottom (because the auto-scroll already settled at the
-    // bottom by the time loadMore returns).
-    LaunchedEffect(scrollRestoreAnchor, isLoadingMore, messages.size) {
-        val anchorId = scrollRestoreAnchor
-        if (anchorId != null && !isLoadingMore) {
-            val anchorIndex = messages.indexOfFirst { it.id == anchorId }
-            if (anchorIndex >= 0) {
-                kotlinx.coroutines.delay(50)
-                val firstVisibleIdx = listState.firstVisibleItemIndex
-                if (firstVisibleIdx > anchorIndex + 5) {
-                    android.util.Log.d("ChatRoomView", "Skipping anchor restore: user scrolled past (firstVisibleIdx=$firstVisibleIdx, anchorIndex=$anchorIndex)")
-                    viewModel.clearScrollRestoreAnchor()
-                    return@LaunchedEffect
-                }
-                listState.scrollToItem(anchorIndex)
-                android.util.Log.d("ChatRoomView", "Restored scroll to anchor $anchorId at index $anchorIndex")
-            }
-            viewModel.clearScrollRestoreAnchor()
-        }
+    // Older messages are prepended under stable keys, so the list keeps its place by itself.
+    LaunchedEffect(scrollRestoreAnchor, isLoadingMore) {
+        if (scrollRestoreAnchor != null && !isLoadingMore) viewModel.clearScrollRestoreAnchor()
     }
-    
+
     // Save scroll position when navigating back
     DisposableEffect(room.jid) {
         onDispose {
@@ -643,81 +591,108 @@ fun ChatRoomView(
         }
     }
     
-    // Scroll position restoration
-    // Save scroll position before loading older messages, restore after loading
-    
-    // Detect when user scrolls near the visual top (older messages) using pixel-based detection
-    // User wants: when scroll position reaches 1050px (150px from top of 1200px area), trigger loading
-    var lastLoadTrigger by remember { mutableStateOf(0L) }
-    
     val isAtTop by remember {
+        derivedStateOf { listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 300 }
+    }
+
+    // ---- Older history (RN MessageList checkIfLoadMore) ----
+    // Asked for while the reader is still far from the top, so a normal scroll finds it there. A
+    // list that does not fill the screen never scrolls: it asks by itself until it does.
+    val hasMoreMessages by viewModel.hasMoreMessages.collectAsState()
+    val latestMessages by rememberUpdatedState(messages)
+    val screenDensity = LocalDensity.current
+    val wantsOlder by remember(room.jid) {
         derivedStateOf {
-            listState.firstVisibleItemIndex == 0 && listState.firstVisibleItemScrollOffset < 300
+            val layout = listState.layoutInfo
+            val visible = layout.visibleItemsInfo
+            if (visible.isEmpty()) return@derivedStateOf true
+            val averageHeight = visible.sumOf { it.size } / visible.size
+            val above = listState.firstVisibleItemIndex * averageHeight + listState.firstVisibleItemScrollOffset
+            above < maxOf(with(screenDensity) { PREFETCH_MIN_DISTANCE.toPx() }.toInt(), PREFETCH_SCREENS * layout.viewportSize.height)
         }
     }
-
-    val currentViewModel by rememberUpdatedState(newValue = viewModel)
-
-    LaunchedEffect(listState) {
-        snapshotFlow {
-            listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-        }
-        .collect { (firstVisibleIndex, firstVisibleOffset) ->
-            val totalItems = listState.layoutInfo.totalItemsCount
-            if (totalItems == 0) return@collect
-
-            // Don't trigger loadMore until the initial auto-scroll-to-bottom has
-            // run. On chat open, the list briefly renders at index 0 before the
-            // auto-scroll fires; without this gate, that brief moment fires
-            // loadMore → sets scrollRestoreAnchor → after auto-scroll lands the
-            // user at the bottom, the anchor restore yanks them back to the top.
-            if (!initialAutoScrollDone) return@collect
-
-            val currentIsLoadingMore = isLoadingMore
-            val nearTop = firstVisibleIndex <= 2 && firstVisibleOffset < 300
-
-            val now = System.currentTimeMillis()
-            val shouldTrigger = nearTop &&
-                               !currentIsLoadingMore &&
-                               (now - lastLoadTrigger) > 600
-
-            if (shouldTrigger) {
-                lastLoadTrigger = now
-
-                // Need ID of OLDEST message (to load messages before it)
-                // messages are sorted ascending: messages.first()=oldest
-                val oldestMessageId = messages
-                    .filter { it.id != "delimiter-new" }
-                    .firstOrNull()
-                    ?.id
-
-                android.util.Log.i("ChatRoomView", "🚀 Load more triggered: firstVisibleIndex=$firstVisibleIndex (nearTop=$nearTop), oldestMessageId=$oldestMessageId")
-                viewModel.loadMoreMessages(idOfMessageBefore = oldestMessageId)
-            }
-        }
+    // Pages in a row that showed nothing new (receipts, reactions). The reader's scroll resets it.
+    var idlePages by remember(room.jid) { mutableStateOf(0) }
+    var countBeforePage by remember(room.jid) { mutableStateOf(-1) }
+    LaunchedEffect(listState.isScrollInProgress) { if (listState.isScrollInProgress) idlePages = 0 }
+    LaunchedEffect(room.jid, wantsOlder, isLoadingMore, isLoading, initialAutoScrollDone, hasMoreMessages, jumpWindow, jumpTarget, idlePages >= MAX_IDLE_PAGES) {
+        // A host's own list asks for history itself.
+        if (config?.customComponents?.customScrollableArea != null) return@LaunchedEffect
+        if (!wantsOlder || isLoadingMore || isLoading || !hasMoreMessages || jumpWindow != null || jumpTarget != null) return@LaunchedEffect
+        if (idlePages >= MAX_IDLE_PAGES) return@LaunchedEffect
+        if (allRoomMessages.isEmpty() || (!initialAutoScrollDone && latestMessages.isNotEmpty())) return@LaunchedEffect
+        val idle = countBeforePage == latestMessages.size
+        // Let the last page be laid out; after one that added nothing, give the server a rest.
+        kotlinx.coroutines.delay(if (idle) 1_000 else 80)
+        if (idle && ++idlePages >= MAX_IDLE_PAGES) return@LaunchedEffect
+        if (!idle) idlePages = 0
+        countBeforePage = latestMessages.size
+        viewModel.loadMoreMessages()
     }
-    
 
     // Get chat config
-    val config by com.ethora.chat.core.store.ChatStore.config.collectAsState()
     val searchEnabled = isMessageSearchEnabled(config) && config?.chatHeaderSettings?.hideSearch != true
-    // Reactions, replies and interactions (web config keys; see ReactionsConfig)
-    val disableInteractions = config?.disableInteractions == true
-    val reactionsEnabled = config?.disableReactions != true && config?.reactions?.enabled != false
-    val reactionPickerEnabled = config?.reactions?.picker != false
-    val quickReactionList = config?.reactions?.quickReactions
-        ?.filter { it.isNotBlank() }
-        ?.take(8)
-        ?.takeIf { it.isNotEmpty() }
-        ?: com.ethora.chat.core.reactions.ReactionEmojis.DEFAULT_QUICK_REACTIONS
-    val repliesEnabled = config?.disableReplies != true
     val currentUserLocalPart = currentUser?.xmppUsername?.substringBefore("@")?.takeIf { it.isNotBlank() }
         ?: currentUser?.id
+    val customArea = config?.customComponents?.customScrollableArea
+    val liveRoom = storeRooms.firstOrNull { it.jid == room.jid } ?: room
     val themeOverrides = com.ethora.chat.ui.styling.LocalChatThemeOverrides.current
-    val chatBackgroundColor = themeOverrides.chatBackground ?: MaterialTheme.colorScheme.background
+    val palette = com.ethora.chat.ui.styling.chatPalette()
+    val t = com.ethora.chat.ui.i18n.rememberChatTranslator()
+    val chatBackgroundColor = (config?.chatRoomStyles?.get("backgroundColor") as? String)
+        ?.let { com.ethora.chat.ui.styling.parseHexColor(it) }
+        ?: themeOverrides.chatBackground ?: palette.chatBackground
 
+    val actions = ConversationActions(
+        viewModel = viewModel,
+        config = config,
+        allMessages = allRoomMessages,
+        myLocalPart = currentUserLocalPart,
+        isMine = { isMessageFromCurrentUser(it, viewModel.currentUserXmppUsername, viewModel.currentUserId) },
+        receiptOf = { message ->
+            com.ethora.chat.core.store.ReadReceipts.compute(
+                messageId = message.id,
+                receivedBy = message.receivedBy,
+                messageIndexById = messageIndexById,
+                lastDisplayedByUser = lastDisplayedByUser,
+                currentXmppUsername = viewModel.currentUserXmppUsername
+            )
+        },
+        pendingMediaOf = { message -> pendingMediaItems.firstOrNull { it.messageId == message.id }?.status },
+        onOpenFile = { openedFile = it },
+        onOpenProfile = { message, user ->
+            if (config?.disableProfilesInteractions != true && user.name != "Deleted User" && !message.senderMasked) {
+                // The message copy is stale: prefer the room's member record per field (web F22).
+                val local = (user.xmppUsername ?: user.id).substringBefore('@')
+                val member = liveRoom.members.orEmpty().firstOrNull { it.xmppUsername.orEmpty().substringBefore('@') == local }
+                UserStore.setSelectedUser(
+                    if (member == null) user else user.copy(
+                        firstName = member.firstName?.takeIf { it.isNotBlank() } ?: user.firstName,
+                        lastName = member.lastName?.takeIf { it.isNotBlank() } ?: user.lastName,
+                        profileImage = member.profileImage?.takeIf { it.isNotBlank() } ?: user.profileImage,
+                        description = member.description?.takeIf { it.isNotBlank() } ?: user.description,
+                        xmppUsername = member.xmppUsername ?: user.xmppUsername ?: local
+                    )
+                )
+            }
+        },
+        onEdit = {
+            editMessageId = it.id
+            editMessageText = it.body
+        },
+        onDelete = { deleteConfirmMessageId = it.id },
+        onOpenThread = { openThread = threadTargetFor(it, allRoomMessages, ThreadSupport.threadParentFor(it)) }
+    )
+    // Replies by the key of the message they answer, for the pill under it.
+    val repliesByParent = remember(allRoomMessages) {
+        allRoomMessages.filter { it.isReply == true && it.isDeleted != true }
+            .groupBy { ThreadSupport.parseMessageReference(it.mainMessage)?.id }
+    }
+    if (selectedUser != null || showChatInfo) RoomOverlays.Register()
+
+    Box(modifier.fillMaxSize().consumeOuterInsets()) {
     Column(
-        modifier = modifier
+        modifier = Modifier
             .fillMaxSize()
             .background(chatBackgroundColor)
             .onGloballyPositioned { coords ->
@@ -756,40 +731,33 @@ fun ChatRoomView(
             // Header (only if not disabled)
             if (config?.disableHeader != true) {
                 val headerSettings = config?.chatHeaderSettings
-                val customTitle = headerSettings?.roomTitleOverrides?.let { overrides ->
-                    overrides[room.jid]
-                        ?: overrides[room.jid.substringBefore("@")]
-                }
-                val hideChatInfoButton = headerSettings?.chatInfoButtonDisabled == true
-                val showBackButton = if (config?.disableRooms == true) {
-                    false
-                } else {
-                    headerSettings?.backButtonDisabled != true
+                val showBack = config?.disableRooms != true && headerSettings?.backButtonDisabled != true
+                val infoAllowed = headerSettings?.chatInfoButtonDisabled != true &&
+                    config?.disableChatInfo?.disableChatHeaderMenu != true
+                val leaveRoomScreen = {
+                    ScrollPositionStore.saveScrollPosition(room.jid, listState.firstVisibleItemIndex)
+                    onBack()
                 }
                 ChatRoomHeader(
-                    title = customTitle ?: room.title,
-                    subtitle = typingSubtitle(composingUsers),
-                    onBack = {
-                        // Save scroll position before navigating back
-                        val currentIndex = listState.firstVisibleItemIndex
-                        ScrollPositionStore.saveScrollPosition(room.jid, currentIndex)
-                        android.util.Log.d("ChatRoomView", "Saved scroll position on back: $currentIndex")
-                        onBack()
+                    room = liveRoom,
+                    config = config,
+                    xmppClient = xmppClient,
+                    composingUsers = composingUsers,
+                    onBack = if (showBack) leaveRoomScreen else null,
+                    onOpenInfo = if (infoAllowed) ({ showChatInfo = true }) else null,
+                    onSearch = if (searchEnabled) ({ showSearch = true }) else null,
+                    callsAllowed = !peerSuspended,
+                    onOpenRoom = onOpenRoom?.let { open ->
+                        { target: Room ->
+                            RoomStore.setCurrentRoom(target)
+                            open(target)
+                        }
                     },
-                    onInfoClick = { showChatInfo = true },
-                    showInfoButton = !hideChatInfoButton,
-                    showBackButton = showBackButton,
-                    onSearchClick = if (searchEnabled) ({ showSearch = true }) else null,
-                    showLanguageButton = com.ethora.chat.core.i18n.shouldShowLanguageSelector(config?.translates),
-                    trailingActions = {
-                        if (!peerSuspended) CallHeaderButtons(
-                            room = room,
-                            xmppClient = xmppClient,
-                            videoCalls = config?.videoCalls
-                        )
-                    }
+                    onLeft = leaveRoomScreen
                 )
+                com.ethora.chat.ui.call.HeaderCallBar()
             }
+            config?.chatHeaderAdditional?.takeIf { it.enabled }?.element?.invoke()
         
         // Message search (header button): full-screen over the room.
         if (showSearch) {
@@ -826,36 +794,84 @@ fun ChatRoomView(
         Box(
             modifier = Modifier
                 .weight(1f)
+                .hideKeyboardOnTap()
                 .onGloballyPositioned { coords ->
-                    val pos = coords.localToRoot(androidx.compose.ui.geometry.Offset.Zero)
-                    messagesBoxOrigin = Pair(pos.x, pos.y)
-                    messagesBoxSize = Pair(coords.size.width.toFloat(), coords.size.height.toFloat())
+                    menu.area = androidx.compose.ui.geometry.Rect(
+                        coords.localToRoot(androidx.compose.ui.geometry.Offset.Zero),
+                        androidx.compose.ui.geometry.Size(coords.size.width.toFloat(), coords.size.height.toFloat())
+                    )
                 }
         ) {
+            themeOverrides.chatBackgroundImage?.let { image ->
+                coil3.compose.AsyncImage(
+                    model = image,
+                    contentDescription = null,
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                    modifier = Modifier.matchParentSize()
+                )
+            }
+            val customTyping = config?.customTypingIndicator?.takeIf { it.enabled }
+            val messageRow: @Composable (com.ethora.chat.core.models.Message, Boolean) -> Unit = row@{ message, showDay ->
+                // One card per scheduled call: the newest message about it (web
+                // collapseScheduledCallMessages). Older ones take no space, not even a date.
+                val meta = message.scheduledCall
+                if (meta != null && messages.lastOrNull { it.scheduledCall?.slug == meta.slug }?.id != message.id) return@row
+                Column {
+                    if (showDay) ConversationDay(message, config)
+                    val systemMessage = config?.customSystemMessage
+                    when {
+                        meta != null -> com.ethora.chat.ui.call.booking.ScheduledCallCard(meta = meta, room = room)
+                        message.isSystemMessage == "true" && systemMessage != null ->
+                            systemMessage(MessageProps(message = message, isUser = false, isReply = false))
+                        message.isSystemMessage == "true" -> SystemMessageBanner(
+                            messageText = com.ethora.chat.core.call.CallLogs.label(message) { key, vars -> t(key, vars) },
+                            colors = config?.colors
+                        )
+                        else -> ConversationMessage(
+                            message = message,
+                            actions = actions,
+                            menu = menu,
+                            parentMessage = quotedParent(message, actions),
+                            threadReplies = if (ThreadSupport.threadParentFor(message) == null) {
+                                repliesByParent[ThreadSupport.threadKey(message)].orEmpty()
+                            } else emptyList(),
+                            highlighted = highlightedId == message.id
+                        )
+                    }
+                }
+            }
             when {
                 // Loader only when loading AND no messages (persistence first: show cached messages immediately)
                 isLoading && messages.isEmpty() -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(32.dp),
-                        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.padding(bottom = 12.dp))
-                        Text(
-                            text = "Loading messages...",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
-                        )
+                    CircularProgressIndicator(Modifier.align(Alignment.Center), color = palette.primary)
+                }
+                messages.isNotEmpty() && customArea != null -> {
+                    val shown = messages.filterNot { it.isDivider() }
+                    val decorated = shown.mapIndexed { index, message ->
+                        DecoratedMessage(message, index == 0 || localDay(shown[index - 1]) != localDay(message))
                     }
+                    customArea(
+                        CustomScrollableAreaProps(
+                            roomJID = room.jid,
+                            messages = shown,
+                            decoratedMessages = decorated,
+                            isLoading = isLoading || isLoadingMore,
+                            isReply = false,
+                            activeMessage = null,
+                            loadMoreMessages = { _, _, _ -> viewModel.loadMoreMessages() },
+                            renderMessage = { row -> messageRow(row.message, row.showDateLabel) },
+                            scrollController = HostScroll,
+                            typingIndicator = if (composingUsers.isEmpty()) null else ({ TypingIndicator(composingUsers) }),
+                            config = config
+                        )
+                    )
                 }
                 messages.isNotEmpty() -> {
                     LazyColumn(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.Bottom),
+                        contentPadding = PaddingValues(vertical = 8.dp),
+                        verticalArrangement = Arrangement.Bottom,
                         reverseLayout = false
                     ) {
                         items(
@@ -871,574 +887,77 @@ fun ChatRoomView(
                                 return@items
                             }
 
-                            // "New messages" delimiter — synthetic Message injected by
-                            // MessageStore.normalizeDelimiterPosition. Renders a centered
-                            // pill (web parity with MessageContainer.tsx:91-95) and
-                            // short-circuits date-separator + grouping + bubble logic.
-                            if (message.id == "delimiter-new") {
-                                NewMessageDivider(colors = config?.colors)
-                                return@items
-                            }
-
-                            // Scheduled-call invite: one card per slug, the newest message wins (web
-                            // collapseScheduledCallMessages); it takes precedence over the system path.
-                            message.scheduledCall?.let { meta ->
-                                val newest = messages.lastOrNull { it?.scheduledCall?.slug == meta.slug }
-                                if (newest?.id == message.id) {
-                                    com.ethora.chat.ui.call.booking.ScheduledCallCard(meta = meta, room = room)
-                                }
-                                return@items
-                            }
-
-                            // Admin-broadcast / system message — render a centered
-                            // banner instead of a chat bubble (web parity:
-                            // MessageContainer.tsx renders <SystemMessage> when
-                            // isSystemMessage === 'true'). Show the day separator
-                            // first, then short-circuit grouping + bubble logic.
-                            if (message.isSystemMessage == "true") {
-                                val prevForSep = if (index > 0) messages[index - 1] else null
-                                val showSep = prevForSep?.let { prev ->
-                                    val c = java.util.Calendar.getInstance().apply {
-                                        time = message.date
-                                        set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0)
-                                        set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
-                                    }
-                                    val p = java.util.Calendar.getInstance().apply {
-                                        time = prev.date
-                                        set(java.util.Calendar.HOUR_OF_DAY, 0); set(java.util.Calendar.MINUTE, 0)
-                                        set(java.util.Calendar.SECOND, 0); set(java.util.Calendar.MILLISECOND, 0)
-                                    }
-                                    c.get(java.util.Calendar.YEAR) != p.get(java.util.Calendar.YEAR) ||
-                                        c.get(java.util.Calendar.DAY_OF_YEAR) != p.get(java.util.Calendar.DAY_OF_YEAR)
-                                } ?: true
-                                Column {
-                                    if (showSep) {
-                                        DateSeparator(date = message.date)
-                                    }
-                                    SystemMessageBanner(
-                                        messageText = message.body,
-                                        colors = config?.colors
-                                    )
-                                }
-                                return@items
-                            }
-
-                            // Calculate if we should show date separator
-                            // In oldest-first list, messages[index-1] is OLDER than messages[index]
-                            // We show separator if day changes between current and PREVIOUS (older) item
-                            val prevMessage = if (index > 0) messages[index - 1] else null
-                            val showDateSeparator = prevMessage?.let { prev ->
-                                val currentDate = java.util.Calendar.getInstance().apply {
-                                    time = message.date
-                                    set(java.util.Calendar.HOUR_OF_DAY, 0)
-                                    set(java.util.Calendar.MINUTE, 0)
-                                    set(java.util.Calendar.SECOND, 0)
-                                    set(java.util.Calendar.MILLISECOND, 0)
-                                }
-                                val prevDate = java.util.Calendar.getInstance().apply {
-                                    time = prev.date
-                                    set(java.util.Calendar.HOUR_OF_DAY, 0)
-                                    set(java.util.Calendar.MINUTE, 0)
-                                    set(java.util.Calendar.SECOND, 0)
-                                    set(java.util.Calendar.MILLISECOND, 0)
-                                }
-                                // Show separator if dates are different
-                                currentDate.get(java.util.Calendar.YEAR) != prevDate.get(java.util.Calendar.YEAR) ||
-                                currentDate.get(java.util.Calendar.DAY_OF_YEAR) != prevDate.get(java.util.Calendar.DAY_OF_YEAR)
-                            } ?: true // Show separator for the very first (oldest) message
-                            
-                            // Show date separator if needed, then the message
-                            Column {
-                                if (showDateSeparator) {
-                                    DateSeparator(date = message.date)
-                                }
-                                
-                                // Check if this message is from the current user
-                                // Compare by checking if senderJID/xmppUsername contains the current user's xmppUsername
-                                val currentUserXmppUsername = viewModel.currentUserXmppUsername
-                                val messageXmppUsername = message.user.xmppUsername ?: ""
-                                val messageUserJID = message.user.userJID ?: ""
-                                
-                                val isUser = isMessageFromCurrentUser(
-                                    message = message,
-                                    currentUserXmppUsername = currentUserXmppUsername,
-                                    currentUserId = viewModel.currentUserId
-                                )
-                                
-                                // Determine if this is the first message in a group
-                                // Group messages from the same user that are within 5 minutes of each other
-                                // Chronological previous is index - 1 (older)
-                                // Chronological next is index + 1 (newer)
-                                //
-                                // Non-bubble rows (the system / admin-broadcast banner and the
-                                // "New Messages" delimiter) are NOT chat bubbles and must act as
-                                // hard group boundaries: the first real message after one always
-                                // shows its avatar + username, and we never group a bubble with a
-                                // banner/delimiter sitting next to it. We therefore (a) detect an
-                                // adjacent boundary and (b) skip those rows when looking for the
-                                // nearest same-sender neighbour.
-                                fun isBoundaryRow(m: com.ethora.chat.core.models.Message?): Boolean =
-                                    m != null && (m.isSystemMessage == "true" || m.id == "delimiter-new")
-
-                                val prevIsBoundary = isBoundaryRow(if (index > 0) messages[index - 1] else null)
-                                val nextIsBoundary = isBoundaryRow(if (index < messages.size - 1) messages[index + 1] else null)
-
-                                val prevChronological = run {
-                                    var i = index - 1
-                                    while (i >= 0 && isBoundaryRow(messages[i])) i--
-                                    if (i >= 0) messages[i] else null
-                                }
-                                val nextChronological = run {
-                                    var i = index + 1
-                                    while (i < messages.size && isBoundaryRow(messages[i])) i++
-                                    if (i < messages.size) messages[i] else null
-                                }
-
-                                val isFirstInGroup = when {
-                                    // A banner / delimiter directly above → always start a new group
-                                    prevIsBoundary -> true
-                                    // Chronologically first (no older message from same user within window)
-                                    prevChronological == null -> true
-                                    // Different user
-                                    prevChronological.user.id != message.user.id -> true
-                                    // More than 5 minutes apart (prevChronological is older)
-                                    else -> {
-                                        val timeDiff = (message.timestamp ?: message.date.time) - (prevChronological.timestamp ?: prevChronological.date.time)
-                                        timeDiff > 5 * 60 * 1000 // 5 minutes in milliseconds
-                                    }
-                                }
-
-                                val isLastInGroup = when {
-                                    // A banner / delimiter directly below → close the group here
-                                    nextIsBoundary -> true
-                                    // Chronologically last (no newer message from same user within window)
-                                    nextChronological == null -> true
-                                    // Different user
-                                    nextChronological.user.id != message.user.id -> true
-                                    // More than 5 minutes apart (nextChronological is newer)
-                                    else -> {
-                                        val timeDiff = (nextChronological.timestamp ?: nextChronological.date.time) - (message.timestamp ?: message.date.time)
-                                        timeDiff > 5 * 60 * 1000 // 5 minutes in milliseconds
-                                    }
-                                }
-                                
-                                // Quote for a reply shown in the main list (web `referencedMessage`):
-                                // the loaded parent, else a stub built from the reference JSON.
-                                val parentRef = ThreadSupport.parseMessageReference(message.mainMessage)
-                                val parentMessage = parentRef?.id?.let { parentId ->
-                                    allRoomMessages.firstOrNull {
-                                        ThreadSupport.threadKey(it) == parentId || it.id == parentId
-                                    } ?: com.ethora.chat.core.models.Message(
-                                        id = parentId,
-                                        user = com.ethora.chat.core.models.User(
-                                            id = parentId,
-                                            name = parentRef.userName
-                                        ),
-                                        date = java.util.Date(),
-                                        body = parentRef.text ?: "",
-                                        roomJid = room.jid
-                                    )
-                                }
-                                // Thread this message opens: its parent for a reply, else itself.
-                                val threadKeyForMessage = ThreadSupport.threadParentFor(message)
-                                
-                                // Add spacing between different users (add extra top padding if first in group and different user)
-                                val topPadding = if (isFirstInGroup && prevChronological != null && prevChronological.user.id != message.user.id) {
-                                    12.dp
+                            if (message.isDivider()) {
+                                val label = config?.customComponents?.customNewMessageLabel
+                                if (label != null) {
+                                    label(com.ethora.chat.core.models.NewMessageLabelProps(config?.colors?.primary))
                                 } else {
-                                    0.dp
+                                    NewMessageDivider(colors = config?.colors)
                                 }
-                                
-                                Box(
-                                    modifier = Modifier
-                                        .padding(top = topPadding)
-                                        .background(
-                                            if (highlightedId == message.id) {
-                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-                                            } else {
-                                                androidx.compose.ui.graphics.Color.Transparent
-                                            }
-                                        )
-                                ) {
-                                    val customMessageComponent = config?.customComponents?.customMessageComponent
-                                    if (customMessageComponent != null) {
-                                        customMessageComponent(
-                                            MessageProps(
-                                                message = message,
-                                                isUser = isUser,
-                                                isReply = message.isReply == true
-                                            )
-                                        )
-                                    } else {
-                                        val pendingMediaItem = pendingMediaItems
-                                            .firstOrNull { it.messageId == message.id }
-                                        val pendingMediaStatus = pendingMediaItem?.status
-                                        val sendFailed = isUser && (
-                                            // A bubble is "failed" iff something explicit said so —
-                                            // either the per-message `sendFailed` flag (set by the
-                                            // 6 s pending-timeout or by an XMPP transport rejection)
-                                            // or the media queue's hard-failed states. Connection-
-                                            // level dips to DEGRADED/CONNECTING used to flip every
-                                            // pending bubble red here, even though sends were still
-                                            // in flight — that turned "sending" into a permanent
-                                            // false alarm. Pending stays pending; only timeouts /
-                                            // explicit failures cross over to the failed state.
-                                            message.sendFailed == true ||
-                                                pendingMediaStatus == com.ethora.chat.core.store.PendingMediaSendStatus.FAILED_WAITING_RETRY ||
-                                                pendingMediaStatus == com.ethora.chat.core.store.PendingMediaSendStatus.PERMANENTLY_FAILED
-                                        )
-                                        val openFailedActions = { tapX: Float, tapY: Float, left: Float, top: Float, right: Float, bottom: Float ->
-                                            contextMenuMessage = message
-                                            contextMenuTap = Pair(tapX, tapY)
-                                            contextMenuBounds = Pair(left, top) to Pair(right, bottom)
-                                        }
-                                        val openThreadFor: () -> Unit = {
-                                            openThread = threadTargetFor(message, allRoomMessages, threadKeyForMessage)
-                                        }
-                                        MessageBubble(
-                                            message = message,
-                                            isUser = isUser,
-                                            parentMessage = parentMessage,
-                                            showReactions = reactionsEnabled,
-                                            onReactionToggle = if (reactionsEnabled && !disableInteractions) ({ emoji: String ->
-                                                viewModel.toggleReaction(message, emoji)
-                                            }) else null,
-                                            currentUserLocalPart = currentUserLocalPart,
-                                            onOpenThread = openThreadFor,
-                                            threadReplyCount = if (threadKeyForMessage == null) {
-                                                allRoomMessages.count { reply ->
-                                                    ThreadSupport.isThreadReplyOf(reply, ThreadSupport.threadKey(message))
-                                                }
-                                            } else 0,
-                                            showAvatar = isFirstInGroup, // Show avatar on first message in group
-                                            showUsername = isFirstInGroup, // Only show username on first message
-                                            // Web parity: timestamp only on the LAST message of a
-                                            // consecutive same-sender group (within the 5-minute
-                                            // window). Otherwise every bubble carries "20:25" which
-                                            // is visual noise. `isLastInGroup` is already computed
-                                            // above from chronological neighbours + time window.
-                                            showTimestamp = isLastInGroup,
-                                            pendingMediaStatus = pendingMediaStatus,
-                                            sendFailed = sendFailed,
-                                            receiptInfo = if (isUser && message.pending != true) {
-                                                com.ethora.chat.core.store.ReadReceipts.compute(
-                                                    messageId = message.id,
-                                                    receivedBy = message.receivedBy,
-                                                    messageIndexById = messageIndexById,
-                                                    lastDisplayedByUser = lastDisplayedByUser,
-                                                    currentXmppUsername = viewModel.currentUserXmppUsername
-                                                )
-                                            } else {
-                                                null
-                                            },
-                                            onMediaClick = { msg -> previewMessage = msg; previewAlbumUrls = null },
-                                            onAttachmentClick = { source, index ->
-                                                val attachments = com.ethora.chat.core.models.MessageAttachments.forMessage(source)
-                                                val picked = attachments.getOrNull(index)
-                                                if (picked != null) {
-                                                    val images = attachments.filter { it.isImage }.map { it.location }
-                                                    previewAlbumUrls = images.takeIf { it.size > 1 }
-                                                    previewAlbumIndex = images.indexOf(picked.location).coerceAtLeast(0)
-                                                    previewMessage = source.withAttachment(picked)
-                                                }
-                                            },
-                                            onFailedClick = openFailedActions,
-                                            onLongPress = if (disableInteractions) null else ({ tapX: Float, tapY: Float, left: Float, top: Float, right: Float, bottom: Float ->
-                                                contextMenuMessage = message
-                                                contextMenuTap = Pair(tapX, tapY)
-                                                contextMenuBounds = Pair(left, top) to Pair(right, bottom)
-                                            }),
-                                            onQuoteClick = { parent -> viewModel.jumpToQuotedMessage(parent) },
-                                            onAvatarClick = { user ->
-                                                val disableProfiles = config?.disableProfilesInteractions == true
-                                                if (!disableProfiles && user.name != "Deleted User" && !message.senderMasked) {
-                                                    // The message copy is stale: prefer the room's member record per field (web F22).
-                                                    val local = (user.xmppUsername ?: user.id).substringBefore('@')
-                                                    val member = room.members.orEmpty().firstOrNull {
-                                                        it.xmppUsername.orEmpty().substringBefore('@') == local
-                                                    }
-                                                    UserStore.setSelectedUser(
-                                                        if (member == null) user else user.copy(
-                                                            firstName = member.firstName?.takeIf { it.isNotBlank() } ?: user.firstName,
-                                                            lastName = member.lastName?.takeIf { it.isNotBlank() } ?: user.lastName,
-                                                            profileImage = member.profileImage?.takeIf { it.isNotBlank() } ?: user.profileImage,
-                                                            description = member.description?.takeIf { it.isNotBlank() } ?: user.description,
-                                                            xmppUsername = member.xmppUsername ?: user.xmppUsername ?: local
-                                                        )
-                                                    )
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
+                                return@items
                             }
+
+                            val previous = messages.getOrNull(index - 1)?.let { if (it.isDivider()) messages.getOrNull(index - 2) else it }
+                            messageRow(message, previous == null || localDay(previous) != localDay(message))
                         }
 
-                        // Typing indicator as the LAST item inside the scroll
-                        // container — matches web's Composing.tsx which renders
-                        // inside MessagesScroll. This way it scrolls together
-                        // with the messages, never overlaps any bubble, and
-                        // "user at bottom" + auto-scroll keeps it visible.
+                        // The header says who is typing; without one, or with the host's own notice, the list does.
                         if (composingUsers.isNotEmpty()) {
-                            item(key = "typing-indicator") {
-                                TypingIndicator(users = composingUsers)
-                            }
-                        }
-                    }
-
-                    // (Typing indicator is now a LazyColumn item above; no
-                    // overlay or sibling row is needed.)
-
-                    // History loader overlayed at the top of the messages list when loading more
-                    // Positioned over the oldest messages (top of the list in reverseLayout)
-                    if (isLoadingMore && isAtTop) {
-                        Box(
-                            modifier = Modifier
-                                .align(androidx.compose.ui.Alignment.TopCenter)
-                                .fillMaxWidth()
-                                .padding(top = 8.dp),
-                            contentAlignment = androidx.compose.ui.Alignment.Center
-                        ) {
-                            Surface(
-                                shape = MaterialTheme.shapes.small,
-                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(16.dp),
-                                        strokeWidth = 2.dp,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                    Text(
-                                        text = "Loading older messages...",
-                                        style = MaterialTheme.typography.labelSmall.copy(
-                                            fontWeight = FontWeight.SemiBold
-                                        ),
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
+                            if (customTyping != null) {
+                                if (customTyping.position == null || customTyping.position == TypingIndicatorPosition.BOTTOM) {
+                                    item(key = "typing-indicator") { CustomTypingIndicator(customTyping, composingUsers) }
+                                }
+                            } else if (config?.disableHeader == true) {
+                                item(key = "typing-indicator") {
+                                    TypingIndicator(composingUsers, Modifier.padding(horizontal = 12.dp, vertical = 6.dp))
                                 }
                             }
                         }
                     }
-                    
+
+                    // Only a reader who outran the prefetch and reached the very top sees it.
+                    if (isLoadingMore && isAtTop) {
+                        CircularProgressIndicator(
+                            Modifier.align(Alignment.TopCenter).padding(top = 12.dp).size(24.dp),
+                            color = palette.primary,
+                            strokeWidth = 2.dp
+                        )
+                    }
+
                     // Jump window: the list shows archive messages around a target.
                     if (jumpWindow != null) {
-                        Surface(
-                            modifier = Modifier
-                                .align(androidx.compose.ui.Alignment.BottomCenter)
-                                .padding(bottom = 16.dp),
-                            shape = MaterialTheme.shapes.extraLarge,
-                            color = MaterialTheme.colorScheme.primary,
-                            shadowElevation = 4.dp
-                        ) {
-                            TextButton(onClick = {
+                        JumpToLatestButton(
+                            onClick = {
                                 scrollToLiveTail = true
                                 viewModel.jumpToLatest()
-                            }) {
-                                Text("Jump to latest messages", color = MaterialTheme.colorScheme.onPrimary)
-                            }
-                        }
-                    }
-                    jumpNotice?.let { notice ->
-                        JumpNoticeCard(
-                            notice = notice,
-                            onDismiss = { viewModel.dismissJumpNotice() },
-                            modifier = Modifier
-                                .align(androidx.compose.ui.Alignment.TopCenter)
-                                .padding(12.dp)
+                            },
+                            modifier = Modifier.align(Alignment.BottomEnd).padding(20.dp)
                         )
                     }
-
-                    // Scroll to bottom button (floating action button) with animation
-                    Box(
-                        modifier = Modifier
-                            .align(androidx.compose.ui.Alignment.BottomEnd)
-                            .padding(16.dp)
-                    ) {
-                        androidx.compose.animation.AnimatedVisibility(
-                            visible = showScrollToBottom,
-                            enter = fadeIn(animationSpec = tween(300)) + 
-                                    slideInVertically(
-                                        initialOffsetY = { it },
-                                        animationSpec = tween(300, easing = FastOutSlowInEasing)
-                                    ),
-                            exit = fadeOut(animationSpec = tween(200)) + 
-                                   slideOutVertically(
-                                       targetOffsetY = { it },
-                                       animationSpec = tween(200)
-                                   )
-                        ) {
-                            Box {
-                                FloatingActionButton(
-                                    onClick = {
-                                        if (jumpWindow != null) {
-                                            scrollToLiveTail = true
-                                            viewModel.jumpToLatest()
-                                        }
-                                        coroutineScope.launch {
-                                            if (jumpWindow == null) scrollToTrueBottom(animate = true)
-                                            unreadCount = 0
-                                        }
-                                    },
-                                    modifier = Modifier.size(48.dp),
-                                    shape = CircleShape,
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    contentColor = MaterialTheme.colorScheme.onPrimary,
-                                    elevation = FloatingActionButtonDefaults.elevation(
-                                        defaultElevation = 6.dp,
-                                        pressedElevation = 8.dp
-                                    )
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.KeyboardArrowDown,
-                                        contentDescription = "Scroll to bottom",
-                                        modifier = Modifier.size(24.dp)
-                                    )
-                                }
-                                
-                                // Unread count badge
-                                if (unreadCount > 0) {
-                                    Surface(
-                                        shape = CircleShape,
-                                        color = MaterialTheme.colorScheme.error,
-                                        modifier = Modifier
-                                            .size(20.dp)
-                                            .align(androidx.compose.ui.Alignment.TopEnd)
-                                            .offset(x = 4.dp, y = (-4).dp)
-                                    ) {
-                                        Box(
-                                            modifier = Modifier.fillMaxSize(),
-                                            contentAlignment = androidx.compose.ui.Alignment.Center
-                                        ) {
-                                            Text(
-                                                text = if (unreadCount > 99) "99+" else unreadCount.toString(),
-                                                style = MaterialTheme.typography.labelSmall.copy(
-                                                    fontWeight = FontWeight.Bold
-                                                ),
-                                                color = MaterialTheme.colorScheme.onError,
-                                                fontSize = 10.sp
-                                            )
-                                        }
-                                    }
-                                }
+                    ScrollToBottomButton(
+                        visible = showScrollToBottom && jumpWindow == null,
+                        unread = unreadCount,
+                        onClick = {
+                            coroutineScope.launch {
+                                scrollToTrueBottom(animate = true)
+                                unreadCount = 0
                             }
-                        }
-                    }
+                        },
+                        modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp)
+                    )
                 }
                 else -> {
-                    // Empty state
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(32.dp),
-                        horizontalAlignment = androidx.compose.ui.Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        Text(
-                            text = "No messages yet",
-                            style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                        )
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text(
-                            text = "Start the conversation!",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.4f)
-                        )
-                    }
+                    ChatPlaceholder("room.empty", "room.empty.hint")
                 }
             }
-            // Context menu overlay inside same Box so coordinates match
-            contextMenuMessage?.let { msg ->
-                val (boxLeft, boxTop) = messagesBoxOrigin
-                val (boxW, boxH) = messagesBoxSize
-                val relLeft = contextMenuBounds.first.first - boxLeft
-                val relTop = contextMenuBounds.first.second - boxTop
-                val relRight = contextMenuBounds.second.first - boxLeft
-                val relBottom = contextMenuBounds.second.second - boxTop
-                val isUserMessage = isMessageFromCurrentUser(
-                    message = msg,
-                    currentUserXmppUsername = viewModel.currentUserXmppUsername,
-                    currentUserId = viewModel.currentUserId
-                )
-                val dismissMenu = {
-                    contextMenuMessage = null
-                    contextMenuTap = Pair(0f, 0f)
-                    contextMenuBounds = Pair(0f, 0f) to Pair(0f, 0f)
-                }
-                val customMessageActions = config?.customComponents?.customMessageActionsComponent
-                if (customMessageActions != null) {
-                    customMessageActions(
-                        MessageActionsProps(
-                            message = msg,
-                            isUser = isUserMessage,
-                            onCopy = { clipboardManager.setText(AnnotatedString(msg.body)) },
-                            onEdit = {
-                                editMessageId = msg.id
-                                editMessageText = msg.body
-                                dismissMenu()
-                            },
-                            onDelete = {
-                                deleteConfirmMessageId = msg.id
-                                dismissMenu()
-                            },
-                            onDismiss = dismissMenu
-                        )
-                    )
-                } else {
-                    MessageContextMenu(
-                        message = msg,
-                        isUser = isUserMessage,
-                        visible = true,
-                        tapX = contextMenuTap.first,
-                        tapY = contextMenuTap.second,
-                        boundsLeft = relLeft,
-                        boundsTop = relTop,
-                        boundsRight = relRight,
-                        boundsBottom = relBottom,
-                        containerWidthPx = boxW,
-                        containerHeightPx = boxH,
-                        onDismiss = dismissMenu,
-                        onCopy = {
-                            clipboardManager.setText(AnnotatedString(msg.body))
-                        },
-                        onEdit = {
-                            editMessageId = msg.id
-                            editMessageText = msg.body
-                            dismissMenu()
-                        },
-                        onDelete = {
-                            deleteConfirmMessageId = msg.id
-                            dismissMenu()
-                        },
-                        onResend = {
-                            viewModel.resendMessage(msg.id)
-                            dismissMenu()
-                        },
-                        quickReactions = if (reactionsEnabled) quickReactionList else null,
-                        myReactions = msg.reaction?.get(currentUserLocalPart)?.emoji?.toSet().orEmpty(),
-                        pickerEnabled = reactionPickerEnabled,
-                        onReaction = if (reactionsEnabled) ({ emoji: String ->
-                            viewModel.toggleReaction(msg, emoji)
-                            dismissMenu()
-                        }) else null,
-                        onReply = if (repliesEnabled) ({
-                            openThread = threadTargetFor(msg, allRoomMessages, ThreadSupport.threadParentFor(msg))
-                            dismissMenu()
-                        }) else null
-                    )
-                }
+            if (customTyping != null) when (customTyping.position) {
+                TypingIndicatorPosition.TOP -> CustomTypingIndicator(customTyping, composingUsers, Modifier.align(Alignment.TopStart))
+                TypingIndicatorPosition.OVERLAY, TypingIndicatorPosition.FLOATING ->
+                    CustomTypingIndicator(customTyping, composingUsers, Modifier.align(Alignment.BottomStart))
+                else -> Unit
             }
+            ConversationMenu(menu, actions)
         }
-        
-        // Typing indicator is now rendered as the final `item` inside the
-        // LazyColumn (see above), so the list itself carries it. No sibling
-        // row here — that previously ate ~46 dp off the messages Box and made
-        // the last bubble feel hidden when someone started typing.
 
         // Input (disable media if config says so)
         val disableMedia = config?.disableMedia == true
@@ -1462,9 +981,6 @@ fun ChatRoomView(
                     kotlinx.coroutines.delay(60)
                     scrollToTrueBottom(animate = true)
                 }
-                if (replyingToMessage != null) {
-                    replyingToMessage = null
-                }
             }
             // Stop typing when message is sent
             viewModel.sendStopTyping()
@@ -1482,14 +998,17 @@ fun ChatRoomView(
         }
 
         val customInputComponent = config?.customComponents?.customInputComponent
-        if (customInputComponent != null) {
+        ChatDock {
+        if (liveRoom.e2ee == true && !com.ethora.chat.core.e2ee.E2eeRuntime.isEnabled() && editMessageId == null) {
+            EncryptedSendNotice()
+        } else if (customInputComponent != null) {
             customInputComponent(
                 SendInputProps(
-                    onSendMessage = { text -> handleSendMessage(text, replyingToMessage?.id) },
+                    onSendMessage = { text -> handleSendMessage(text, null) },
                     onSendMedia = if (handleSendMedia == null) null else mediaBytes@{ bytes, mime ->
                         viewModel.sendMedia(bytes, mime)
                     },
-                    placeholderText = "Type a message...",
+                    placeholderText = t("input.placeholder"),
                     messageText = if (editMessageId != null) editMessageText else "",
                     isEditing = editMessageId != null,
                     editMessageId = editMessageId,
@@ -1505,9 +1024,6 @@ fun ChatRoomView(
                         kotlinx.coroutines.delay(60)
                         scrollToTrueBottom(animate = true)
                     }
-                    if (replyingToMessage != null) {
-                        replyingToMessage = null
-                    }
                     viewModel.sendStopTyping()
                 }
             val handleSendMediaWithCaption: ((java.io.File, String, String, String?) -> Unit)? =
@@ -1518,23 +1034,17 @@ fun ChatRoomView(
                         kotlinx.coroutines.delay(60)
                         scrollToTrueBottom(animate = true)
                     }
-                    if (replyingToMessage != null) {
-                        replyingToMessage = null
-                    }
                     viewModel.sendStopTyping()
                 }
-            if (peerSuspended) {
-                Text(
-                    text = com.ethora.chat.ui.i18n.rememberChatTranslator()("peer.suspended.notice"),
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.fillMaxWidth().padding(16.dp)
-                )
-            } else ChatInput(
+            if (peerSuspended) PeerSuspendedNotice() else ChatInput(
                 onSendMessage = handleSendMessage,
                 onSendMedia = handleSendMedia,
                 onSendMediaWithCaption = handleSendMediaWithCaption,
                 onSendMediaBatch = handleSendMediaBatch,
+                onSendVoice = if (disableMedia) null else { clip ->
+                    viewModel.sendVoice(clip, null)
+                    pendingOwnMessageAutoScroll = true
+                },
                 onStartTyping = {
                     viewModel.sendStartTyping()
                 },
@@ -1546,220 +1056,175 @@ fun ChatRoomView(
                     editMessageId = null
                     editMessageText = ""
                 },
-                replyingToMessage = replyingToMessage,
-                onReplyCancel = {
-                    replyingToMessage = null
-                },
                 canSendMessage = canSendMessage
             )
         }
         
-        // Thread panel (full screen)
+        }
+
+        deleteConfirmMessageId?.let { id ->
+            DeleteMessageDialog(onConfirm = { viewModel.deleteMessage(id) }, onDismiss = { deleteConfirmMessageId = null })
+        }
+        }
+    }
+
+    // Over the header and the composer, so it covers the whole room.
+    if (selectedUser == null && !showChatInfo) {
         openThread?.let { target ->
-            ThreadDialog(
-                room = room,
-                target = target,
-                viewModel = viewModel,
-                allMessages = allRoomMessages,
-                isMine = { msg ->
-                    isMessageFromCurrentUser(
-                        message = msg,
-                        currentUserXmppUsername = viewModel.currentUserXmppUsername,
-                        currentUserId = viewModel.currentUserId
-                    )
-                },
-                localPartOfCurrentUser = currentUserLocalPart,
-                reactionsEnabled = reactionsEnabled,
-                quickReactions = quickReactionList,
-                pickerEnabled = reactionPickerEnabled,
-                interactionsEnabled = !disableInteractions,
-                onClose = { openThread = null }
-            )
-        }
-
-        // File preview dialog
-        val roomImageUrls = remember(messages) {
-            messages
-                .filter { it.mimetype?.startsWith("image/") == true }
-                .mapNotNull { msg -> msg.location?.takeIf { it.isNotBlank() } ?: msg.locationPreview?.takeIf { it.isNotBlank() } }
-        }
-        val initialImageIndex = remember(previewMessage, roomImageUrls) {
-            val previewUrl = previewMessage?.let { it.location?.takeIf { u -> u.isNotBlank() } ?: it.locationPreview?.takeIf { u -> u.isNotBlank() } }
-            if (previewUrl == null) 0 else roomImageUrls.indexOf(previewUrl).takeIf { it >= 0 } ?: 0
-        }
-        FilePreviewDialog(
-            message = previewMessage,
-            galleryImageUrls = previewAlbumUrls ?: roomImageUrls,
-            galleryInitialIndex = if (previewAlbumUrls != null) previewAlbumIndex else initialImageIndex,
-            onDismiss = {
-                previewMessage = null
-                previewAlbumUrls = null
+            key(target.key) {
+                ThreadPane(
+                    room = liveRoom,
+                    target = target,
+                    actions = actions,
+                    composerBlocked = if (peerSuspended) ({ PeerSuspendedNotice() }) else null,
+                    onClose = { openThread = null }
+                )
             }
+        }
+        when (val notice = jumpNotice) {
+            is JumpNotice.Archived -> ArchivedMessageCard(notice.preview, onClose = viewModel::dismissJumpNotice)
+            is JumpNotice.NotFound -> LaunchedEffect(notice) {
+                com.ethora.chat.core.store.ChatToasts.showKey("search.messages.notFound", isError = true)
+                viewModel.dismissJumpNotice()
+            }
+            null -> Unit
+        }
+    }
+    }
+
+    openedFile?.let { file ->
+        OpenedFile(
+            file = file,
+            messages = allRoomMessages,
+            actions = actions,
+            onReachedOldest = {
+                if (jumpWindow == null && hasMoreMessages && !isLoadingMore) viewModel.loadMoreMessages()
+            },
+            onDismiss = { openedFile = null }
         )
-        
-        // Delete confirmation dialog (like web ChatWrapper delete modal)
-        if (deleteConfirmMessageId != null) {
-            AlertDialog(
-                onDismissRequest = { deleteConfirmMessageId = null },
-                title = { Text("Delete message") },
-                text = { Text("Are you sure you want to delete this message?") },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            viewModel.deleteMessage(deleteConfirmMessageId!!)
-                            deleteConfirmMessageId = null
-                        }
-                    ) {
-                        Text("Delete", color = MaterialTheme.colorScheme.error)
-                    }
-                },
-                dismissButton = {
-                    TextButton(onClick = { deleteConfirmMessageId = null }) {
-                        Text("Cancel")
-                    }
-                }
-            )
-        }
-        } // End of else block - closes the else that starts at line 148
     }
 }
 
-private fun typingSubtitle(users: List<String>): String? = when {
-    users.isEmpty() -> null
-    users.size == 1 -> "${users[0]} is typing"
-    users.size == 2 -> "${users[0]} and ${users[1]} are typing"
-    else -> "${users.size} people are typing"
+/** A host's own list (`customScrollableArea`) scrolls itself: there is nothing here to drive. */
+private object HostScroll : ScrollControllerAPI {
+    override fun scrollToBottom() = Unit
+    override suspend fun waitForImagesLoaded() = Unit
+    override val showScrollButton: Boolean = false
+    override val newMessagesCount: Int = 0
+    override fun resetNewMessageCounter() = Unit
 }
 
+/**
+ * Keeps the last visible row at the same distance from the composer while the list gets shorter or
+ * taller (keyboard, attachments), as an inverted list does.
+ */
 @Composable
-@OptIn(ExperimentalMaterial3Api::class)
-private fun ChatRoomHeader(
-    title: String,
-    subtitle: String? = null,
-    onBack: () -> Unit,
-    onInfoClick: () -> Unit,
-    showInfoButton: Boolean,
-    showBackButton: Boolean,
-    onSearchClick: (() -> Unit)? = null,
-    showLanguageButton: Boolean,
-    trailingActions: @Composable () -> Unit = {}
-) {
-    val t = com.ethora.chat.ui.i18n.rememberChatTranslator()
-    val headerColor = com.ethora.chat.ui.styling.LocalChatThemeOverrides.current.headerBackground
-        ?: MaterialTheme.colorScheme.surface
-    Surface(
-        tonalElevation = 0.dp,
-        shadowElevation = 0.dp,
-        color = headerColor
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(52.dp)
-                .padding(horizontal = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (showBackButton) {
-                IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.ArrowBack,
-                        contentDescription = t("header.action.back")
-                    )
-                }
-            } else {
-                Spacer(modifier = Modifier.width(8.dp))
-            }
-
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
-                    maxLines = 1
-                )
-                if (subtitle != null) {
-                    Text(
-                        text = subtitle,
-                        style = MaterialTheme.typography.bodySmall.copy(fontStyle = FontStyle.Italic),
-                        color = MaterialTheme.colorScheme.primary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            if (onSearchClick != null) {
-                IconButton(onClick = onSearchClick, modifier = Modifier.size(40.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.Search,
-                        contentDescription = "Search messages"
-                    )
-                }
-            }
-
-            if (showLanguageButton) {
-                LanguageSelectorButton()
-            }
-            trailingActions()
-
-            if (showInfoButton) {
-                IconButton(onClick = onInfoClick, modifier = Modifier.size(40.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.MoreVert,
-                        contentDescription = t("header.chatMenu")
-                    )
-                }
-            }
+internal fun KeepBottomInPlace(list: LazyListState) {
+    LaunchedEffect(list) {
+        var height = 0
+        snapshotFlow { list.layoutInfo.viewportSize.height }.collect { now ->
+            val delta = height - now
+            // Growing at the very bottom, the list has already closed the gap by itself.
+            if (height > 0 && (delta > 0 || (delta < 0 && list.canScrollForward))) list.scroll { scrollBy(delta.toFloat()) }
+            if (now > 0) height = now
         }
+    }
+}
+
+private const val MAX_IDLE_PAGES = 40
+private const val PREFETCH_SCREENS = 3
+private val PREFETCH_MIN_DISTANCE = 1200.dp
+private const val LOCAL_DIVIDER_ID = "delimiter-new-local"
+
+/** The "New messages" rows: the store's own (`delimiter-new`) and the one for a reader scrolled up. */
+internal fun com.ethora.chat.core.models.Message.isDivider(): Boolean = id.startsWith("delimiter-new")
+
+/** Puts a "New messages" row before the first message newer than [seenUpTo]. */
+internal fun withLocalDivider(
+    messages: List<com.ethora.chat.core.models.Message>,
+    seenUpTo: Long?
+): List<com.ethora.chat.core.models.Message> {
+    if (seenUpTo == null) return messages
+    val first = messages.indexOfFirst { !it.isDivider() && (it.timestamp ?: it.date.time) > seenUpTo }
+    if (first <= 0) return messages
+    val divider = com.ethora.chat.core.models.Message(
+        id = LOCAL_DIVIDER_ID,
+        user = com.ethora.chat.core.models.User(id = "system"),
+        date = java.util.Date(seenUpTo),
+        timestamp = seenUpTo,
+        body = "",
+        roomJid = messages[first].roomJid
+    )
+    // The store's line may sit right there already.
+    if (messages[first - 1].isDivider()) return messages
+    return messages.subList(0, first) + divider + messages.subList(first, messages.size)
+}
+
+/** The day label, or the host's own. */
+@Composable
+internal fun ConversationDay(message: com.ethora.chat.core.models.Message, config: com.ethora.chat.core.config.ChatConfig?) {
+    val custom = config?.customComponents?.customDaySeparator
+    if (custom == null) {
+        DateSeparator(date = message.date)
+    } else {
+        val label = dayLabel(message.date, com.ethora.chat.ui.i18n.rememberChatTranslator())
+        custom(com.ethora.chat.core.models.DaySeparatorProps(message.date, label))
     }
 }
 
 @Composable
-private fun JumpNoticeCard(
-    notice: JumpNotice,
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier
+private fun PeerSuspendedNotice() {
+    Text(
+        text = com.ethora.chat.ui.i18n.rememberChatTranslator()("peer.suspended.notice"),
+        fontSize = 14.sp,
+        color = com.ethora.chat.ui.styling.chatPalette().textSecondary,
+        modifier = Modifier.fillMaxWidth().padding(16.dp)
+    )
+}
+
+/**
+ * A tapped file: a picture or video opens the viewer over everything of that kind in the same
+ * list (the chat, or the one thread), anything else opens its own page.
+ */
+@Composable
+private fun OpenedFile(
+    file: com.ethora.chat.core.models.Message,
+    messages: List<com.ethora.chat.core.models.Message>,
+    actions: ConversationActions,
+    onReachedOldest: () -> Unit,
+    onDismiss: () -> Unit
 ) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        tonalElevation = 3.dp,
-        color = MaterialTheme.colorScheme.surfaceVariant
-    ) {
-        Column(
-            modifier = Modifier.padding(12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            when (notice) {
-                is JumpNotice.Archived -> {
-                    Text(
-                        text = "Older message",
-                        style = MaterialTheme.typography.labelLarge,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = notice.preview.body,
-                        style = MaterialTheme.typography.bodyMedium,
-                        maxLines = 3,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Text(
-                        text = "This message is older than the history available in this chat, so it cannot be shown in place.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                is JumpNotice.NotFound -> Text(
-                    text = "That message is too far back to load.",
-                    style = MaterialTheme.typography.bodyMedium
-                )
-            }
-            TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End)) {
-                Text("Dismiss")
-            }
+    val opened = remember(file) { mediaOf(file).firstOrNull() }
+    if (opened == null) {
+        FilePage(file, onDismiss)
+        return
+    }
+    val blocked by com.ethora.chat.core.store.BlockedUsers.ids.collectAsState()
+    val restricted by com.ethora.chat.core.store.TrustSafetyStore.blocked.collectAsState()
+    val revealed by com.ethora.chat.core.store.TrustSafetyStore.revealed.collectAsState()
+    val feed = remember(messages, file.id, blocked, restricted, revealed) {
+        val thread = messages.firstOrNull { it.id == file.id }?.let(ThreadSupport::replyParentId)
+        // What the chat covers or hides must not show up by swiping.
+        collectMedia(messages.filter { ThreadSupport.replyParentId(it) == thread }) { message ->
+            (message.id == file.id || message.moderation == null || message.moderation?.action == "none") &&
+                (message.id in revealed || (!message.isSensitive && message.id !in restricted)) &&
+                (actions.isMine(message) ||
+                    !com.ethora.chat.core.store.BlockedUsers.isBlocked(message.user.xmppUsername ?: message.user.id))
         }
     }
+    // An unsealed or still uploading file is not in the feed: it opens alone.
+    val inFeed = feed.any { it.key == opened.key }
+    fun source(item: MediaItemRef) = messages.firstOrNull { it.id == item.message.id } ?: item.message
+    MediaViewer(
+        items = if (inFeed) feed else listOf(opened),
+        initialKey = opened.key,
+        actions = ViewerActions(
+            onReply = if (actions.canReply) ({ item -> actions.onOpenThread?.invoke(source(item)) }) else null,
+            canDelete = { actions.interactive && actions.isMine(it.message) },
+            onDelete = { actions.onDelete(source(it)) },
+            historyKey = messages.size,
+            onReachedOldest = { if (inFeed) onReachedOldest() }
+        ),
+        onDismiss = onDismiss
+    )
 }

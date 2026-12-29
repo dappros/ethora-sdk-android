@@ -7,6 +7,8 @@ import com.ethora.chat.core.models.Message
 import com.ethora.chat.core.models.MessageAttachments
 import com.ethora.chat.core.models.User
 import com.ethora.chat.core.networking.XmppCredentialRecovery
+import com.ethora.chat.core.store.ChatStore
+import com.ethora.chat.core.store.MessageStore
 import com.ethora.chat.core.store.RoomStore
 import com.ethora.chat.core.store.LogStore
 import kotlinx.coroutines.*
@@ -95,10 +97,23 @@ class XMPPClient(
 
     // Reconnection
     private var reconnectAttempts: Int = 0
-    private val maxReconnectAttempts: Int = 5
-    private val reconnectDelay: Long = 2000L
-    private var reconnecting: Boolean = false
+    private val reconnectLock = Any()
     private var reconnectJob: Job? = null
+    private var lastForcedReconnectAt: Long = 0L
+    private var watchdogJob: Job? = null
+    @Volatile private var connectingSince: Long = 0L
+
+    /** Set by disconnect(), a lost session and background suspension: nothing may reopen the socket. */
+    @Volatile private var suppressReconnect: Boolean = false
+    @Volatile private var suspendedForBackground: Boolean = false
+    private var authRecoveryFailures: Int = 0
+
+    /** Bumped whenever the stream is replaced or lost, so a join from the old stream marks nothing. */
+    private val connectionEpoch = java.util.concurrent.atomic.AtomicInteger(0)
+    private val flushMutex = Mutex()
+    /** Keeps a background suspension and a reconnect from tearing down each other's socket. */
+    private val streamMutex = Mutex()
+    private var joinSweepJob: Job? = null
 
     // Ping/Pong
     private var pingJob: Job? = null
@@ -114,7 +129,7 @@ class XMPPClient(
     private val roomsWithPresenceResponse = CopyOnWriteArraySet<String>()
     private val roomPresenceInFlight = ConcurrentHashMap<String, Deferred<Boolean>>()
     private val roomPresenceBlockedUntil = ConcurrentHashMap<String, Long>()
-    private val presenceFailureBackoffMs: Long = 2_000L
+    private val presenceFailureBackoffMs: Long = resolvedSettings.historyQoS.presenceFailureBackoffMs
 
     // Active MUCs
     private val activeMUCs = ConcurrentHashMap<String, MultiUserChat>()
@@ -276,12 +291,19 @@ class XMPPClient(
             }
         }
 
+        val joinEpoch = connectionEpoch.get()
+        // An outcome from a stream that is gone must not block the room on the new one.
+        fun block() {
+            if (joinEpoch == connectionEpoch.get()) {
+                roomPresenceBlockedUntil[bareRoomJid] = System.currentTimeMillis() + presenceFailureBackoffMs
+            }
+        }
         val deferred = scope.async {
             try {
                 LogStore.info(TAG, "Presence send start room=$bareRoomJid source=$source", category = "presence")
                 val sent = sendPresenceInRoom(bareRoomJid)
                 if (!sent) {
-                    roomPresenceBlockedUntil[bareRoomJid] = System.currentTimeMillis() + presenceFailureBackoffMs
+                    block()
                     LogStore.warning(TAG, "Presence send failed room=$bareRoomJid source=$source", category = "presence")
                     return@async false
                 }
@@ -295,11 +317,11 @@ class XMPPClient(
                     delay(100)
                 }
 
-                roomPresenceBlockedUntil[bareRoomJid] = System.currentTimeMillis() + presenceFailureBackoffMs
+                block()
                 LogStore.warning(TAG, "Presence timeout room=$bareRoomJid source=$source timeoutMs=$timeoutMs", category = "presence")
                 false
             } catch (e: Exception) {
-                roomPresenceBlockedUntil[bareRoomJid] = System.currentTimeMillis() + presenceFailureBackoffMs
+                block()
                 LogStore.error(TAG, "Presence error room=$bareRoomJid source=$source error=${e.message}", category = "presence")
                 false
             } finally {
@@ -340,11 +362,37 @@ class XMPPClient(
      * you may need to use Smack's WebSocket extension or a different library.
      */
     suspend fun initializeClient() {
-        if (status == ConnectionStatus.ONLINE || status == ConnectionStatus.CONNECTING) {
-            Log.w(TAG, "Already connected or connecting, skipping initializeClient")
-            return
-        }
+        // Only this explicit call lifts the block set by disconnect() or a lost session.
+        synchronized(reconnectLock) { if (!suspendedForBackground) suppressReconnect = false }
+        openStream()
+    }
 
+    /** Every connect goes through here, one at a time. [replaceSince]: when a forced reconnect was asked for. */
+    private suspend fun openStream(replaceSince: Long? = null) = streamMutex.withLock {
+        val claimed = synchronized(reconnectLock) {
+            val now = System.currentTimeMillis()
+            val allowed = ReconnectPolicy.mayOpen(
+                status = status,
+                connectingForMs = now - connectingSince,
+                suppressed = suppressReconnect || suspendedForBackground,
+                replace = replaceSince != null,
+                openedSinceRequest = replaceSince != null && connectingSince >= replaceSince
+            )
+            if (allowed) {
+                status = ConnectionStatus.CONNECTING
+                connectingSince = now
+            }
+            allowed
+        }
+        if (!claimed) {
+            Log.d(TAG, "Connect skipped: status=$status suppressed=$suppressReconnect suspended=$suspendedForBackground")
+            return@withLock
+        }
+        if (replaceSince != null) resetStreamState()
+        connectClaimed()
+    }
+
+    private suspend fun connectClaimed() {
         Log.d(TAG, "Starting XMPP client initialization...")
         Log.d(TAG, "Connection details:")
         Log.d(TAG, "  - WebSocket URL: $devServer")
@@ -352,18 +400,21 @@ class XMPPClient(
         Log.d(TAG, "  - Conference: $conference")
         Log.d(TAG, "  - Username: $username")
         
-        setStatus(ConnectionStatus.CONNECTING)
+        delegate?.onStatusChanged(this, ConnectionStatus.CONNECTING)
+        startWatchdog()
 
         try {
             // Disconnect existing connections if any
             connection?.disconnect()
             webSocketConnection?.disconnect()
             Log.d(TAG, "Disconnected any existing connections")
+            // Nothing can arrive now, so what is cached ends where the gap begins.
+            com.ethora.chat.core.store.IncrementalHistoryLoader.captureAnchors()
 
             if (useWebSocket) {
                 // Use WebSocket connection
                 Log.d(TAG, "Using WebSocket connection")
-                webSocketConnection = XMPPWebSocketConnection(
+                val ws = XMPPWebSocketConnection(
                     wsUrl = devServer,
                     username = username,
                     password = password,
@@ -372,32 +423,36 @@ class XMPPClient(
                     resource = resource,
                     dnsFallbackOverrides = dnsFallbackOverrides
                 )
-                webSocketConnection?.setClientWrapper(this@XMPPClient)
-                webSocketConnection?.credentialsProvider = {
+                webSocketConnection = ws
+                ws.setClientWrapper(this@XMPPClient)
+                ws.credentialsProvider = {
                     val fresh = credentialsProvider?.invoke()
                     if (fresh != null) updateCredentials(fresh.first, fresh.second)
                     fresh
                 }
-                webSocketConnection?.setDelegate(object : XMPPClientDelegate {
+                ws.joinHistoryStanzas = historyQoS.joinHistoryStanzas
+                ws.onAuthRecoveryExhausted = { if (webSocketConnection === ws) onAuthRecoveryExhausted() }
+                ws.onAuthRecoveryUnavailable = { if (webSocketConnection === ws) onAuthRecoveryUnavailable() }
+                ws.setDelegate(object : XMPPClientDelegate {
                     override fun onXMPPClientConnected(client: XMPPClient) {
+                        // A replaced stream has no say any more.
+                        if (webSocketConnection !== ws) return
                         reconnectAttempts = 0
+                        authRecoveryFailures = 0
+                        resetStreamState()
                         setStatus(ConnectionStatus.ONLINE)
-                        scope.launch {
-                            try {
-                                sendAllPresencesAndMarkReady()
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Error sending presences on connect", e)
-                                presencesReady = true
-                            }
-                        }
+                        startJoinSweep()
+                        flushOutboundSends()
+                        scope.launch { com.ethora.chat.core.store.InitBeforeLoadFlow.refreshOnOnline(this@XMPPClient) }
                         delegate?.onXMPPClientConnected(this@XMPPClient)
                     }
                     
                     override fun onXMPPClientDisconnected(client: XMPPClient) {
+                        if (webSocketConnection !== ws) return
+                        resetStreamState()
                         setStatus(ConnectionStatus.OFFLINE)
-                        presencesReady = false
                         delegate?.onXMPPClientDisconnected(this@XMPPClient)
-                        handleReconnection()
+                        scheduleReconnect()
                     }
                     
                     override fun onMessageReceived(client: XMPPClient, message: Message) {
@@ -410,6 +465,7 @@ class XMPPClient(
                     }
                     
                     override fun onStatusChanged(client: XMPPClient, status: ConnectionStatus) {
+                        if (webSocketConnection !== ws) return
                         setStatus(status)
                         delegate?.onStatusChanged(this@XMPPClient, status)
                     }
@@ -428,7 +484,9 @@ class XMPPClient(
                 })
                 
                 Log.d(TAG, "Attempting WebSocket connection...")
-                webSocketConnection?.connect()
+                ws.connect()
+                // A logout or a suspension that came while the socket was being created.
+                if (suppressReconnect) ws.disconnect()
                 
             } else {
                 // Use TCP connection (fallback)
@@ -519,8 +577,7 @@ class XMPPClient(
             Log.e(TAG, "  Error message: ${e.message}")
             e.printStackTrace()
             setStatus(ConnectionStatus.ERROR)
-            // Don't auto-reconnect for testing - let user see the error
-            delegate?.onStatusChanged(this, ConnectionStatus.ERROR)
+            scheduleReconnect()
         }
     }
 
@@ -528,9 +585,27 @@ class XMPPClient(
      * Disconnect XMPP client
      */
     fun disconnect() {
-        scope.launch {
+        synchronized(reconnectLock) {
+            suppressReconnect = true
+            // Or a later resume() would bring the signed-out account back.
+            suspendedForBackground = false
+        }
+        cancelScheduledReconnect()
+        // At once, not only in the coroutine below, which cleanup() may cancel.
+        webSocketConnection?.disconnect()
+        watchdogJob?.cancel()
+        watchdogJob = null
+        joinSweepJob?.cancel()
+        connectionEpoch.incrementAndGet()
+        setStatus(ConnectionStatus.DISCONNECTING)
+        scope.launch { finishDisconnect() }
+    }
+
+    private suspend fun finishDisconnect() {
+        streamMutex.withLock {
+            // An explicit connect came after the disconnect: the stream is that one's now.
+            if (!suppressReconnect) return@withLock
             try {
-                setStatus(ConnectionStatus.DISCONNECTING)
                 stopPing()
                 if (useWebSocket) {
                     webSocketConnection?.disconnect()
@@ -574,11 +649,24 @@ class XMPPClient(
         showInChannel: Boolean = false,
         mainMessage: String? = null,
         customId: String? = null,
-        translateSource: String? = null
+        translateSource: String? = null,
+        /** SDK-internal: this call replays a buffered send. */
+        fromQueue: Boolean = false
     ): String? {
         return try {
             onCriticalSend()
             val sendStartedAt = System.currentTimeMillis()
+            // No live stream, or older sends are still waiting their turn: buffer and replay in order.
+            if (!fromQueue && (!isFullyConnected() || OutboundSendQueue.size() > 0 || flushMutex.isLocked)) {
+                val id = customId ?: "send-text-message-${System.currentTimeMillis()}"
+                enqueueOutboundSend(id, roomJID) { client ->
+                    client.sendMessage(
+                        roomJID, messageBody, firstName, lastName, photo, walletAddress,
+                        isReply, showInChannel, mainMessage, id, translateSource, fromQueue = true
+                    )
+                }
+                return id
+            }
             if (!isFullyConnected()) {
                 LogStore.error(TAG, "Send blocked: XMPP not fully connected for $roomJID", category = "xmpp-send")
                 Log.e(TAG, "Cannot send message: not fully connected")
@@ -766,7 +854,9 @@ class XMPPClient(
         val now = System.currentTimeMillis()
         val boostUntil = activeRoomBoostUntil[roomJID] ?: 0L
         val isCurrentRoom = RoomStore.currentRoom.value?.jid == roomJID
-        if (beforeMessageId == null && (boostUntil > now || isCurrentRoom)) return HistoryPriority.ACTIVE
+        if (historyQoS.alwaysPrioritizeActiveRoom && beforeMessageId == null && (boostUntil > now || isCurrentRoom)) {
+            return HistoryPriority.ACTIVE
+        }
         if ((now - lastCriticalSendAtMs) <= historyQoS.softPauseAfterSendMs) return HistoryPriority.SEND_ACK
         return HistoryPriority.BACKGROUND
     }
@@ -1192,6 +1282,7 @@ class XMPPClient(
             val originalName = extractAttribute(dataXml, "originalName")
             val size = extractAttribute(dataXml, "size")
             val waveForm = extractAttribute(dataXml, "waveForm")
+            val duration = extractAttribute(dataXml, "duration")?.takeIf { it.isNotBlank() }
             // Admin-broadcast / system flag (see realtime parser). Carried so
             // history-loaded banners render the same as live ones.
             val isSystemMessage = extractAttribute(dataXml, "isSystemMessage")
@@ -1277,6 +1368,7 @@ class XMPPClient(
                 originalName = originalName,
                 size = size,
                 waveForm = waveForm,
+                duration = duration,
                 caption = caption,
                 attachments = attachments,
                 archiveId = stanzaIdValue.takeIf { it.isNotBlank() } ?: archiveMessageId,
@@ -1393,33 +1485,50 @@ class XMPPClient(
      * Send presence to all rooms
      */
     suspend fun sendAllPresencesToRooms(): Boolean {
-        return try {
-            // Check if client is connected before sending presence
-            if (!isFullyConnected()) {
-                Log.w(TAG, "Cannot send presence to rooms: not fully connected")
-                return false
-            }
-            
-            val rooms = RoomStore.rooms.value
-            if (rooms.isEmpty()) {
-                return true
-            }
-            
-            rooms.forEach { room ->
-                try {
-                    sendPresenceInRoom(room.jid)
-                    kotlinx.coroutines.delay(50)
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to send presence to ${room.jid}", e)
+        if (!isFullyConnected()) {
+            Log.w(TAG, "Cannot send presence to rooms: not fully connected")
+            return false
+        }
+        val epoch = connectionEpoch.get()
+        val queue = RoomJoinPlan.order(
+            RoomStore.rooms.value.map { it.jid to (it.lastMessageTimestamp ?: 0L) },
+            ::hasPresenceResponseForRoom
+        ).toMutableList()
+        val lock = Any()
+        coroutineScope {
+            repeat(historyQoS.joinConcurrency.coerceAtLeast(1)) {
+                launch {
+                    while (epoch == connectionEpoch.get()) {
+                        val jid = synchronized(lock) {
+                            RoomJoinPlan.pickNext(queue, RoomStore.currentRoom.value?.jid)
+                        } ?: break
+                        ensureRoomPresence(jid, RoomJoinPlan.JOIN_TIMEOUT_MS, waitForJoin = true, source = "background")
+                        delay(RoomJoinPlan.PACING_MS)
+                    }
                 }
             }
-            true
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to send presence to all rooms", e)
-            false
+        }
+        return epoch == connectionEpoch.get()
+    }
+
+    /** Joins rooms that appeared after the connect (the room list landed). Returns at once. */
+    fun joinRoomsInBackground() {
+        if (isFullyConnected()) startJoinSweep()
+    }
+
+    /** Joins every room in the background, then retries the ones that did not answer (2, 5 and 10 s). */
+    private fun startJoinSweep() {
+        joinSweepJob?.cancel()
+        joinSweepJob = scope.launch {
+            sendAllPresencesAndMarkReady()
+            for (wait in RoomJoinPlan.RETRY_DELAYS_MS) {
+                if (RoomStore.rooms.value.all { hasPresenceResponseForRoom(it.jid) }) break
+                delay(wait)
+                sendAllPresencesToRooms()
+            }
         }
     }
-    
+
     /**
      * Send general presence and then presence to all rooms
      */
@@ -1503,6 +1612,7 @@ class XMPPClient(
         if (!isFullyConnected()) return null
         val ws = webSocketConnection ?: return null
         val json = ws.getChatsPrivateStore() ?: return null
+        if (json.isBlank()) return emptyMap()
         return try {
             // Tiny JSON parser for { "jid": "ts", ... } — no deps.
             org.json.JSONObject(json).let { obj ->
@@ -1528,15 +1638,27 @@ class XMPPClient(
      * merge in the new `chatId → timestamp`, write it back. If the store is
      * missing, bootstrap it with all provided `chats` set to "0".
      */
+    private val privateStoreMutex = Mutex()
+
+    /** `disableLastRead`: read positions stay on this device. */
+    internal fun lastReadDisabled(): Boolean =
+        resolvedSettings.disableLastRead || ChatStore.getConfig()?.disableLastRead == true
+
     suspend fun setTimestampInPrivateStore(
         chatId: String,
         timestamp: Long,
         chats: List<String>? = null
-    ): Boolean {
-        if (chatId.isBlank()) return false
-        val current = getChatsPrivateStore()
+    ): Boolean = privateStoreMutex.withLock {
+        if (chatId.isBlank() || lastReadDisabled()) return@withLock false
+        // Unknown contents must not be overwritten: they hold every other room's marker.
+        val current = getChatsPrivateStore() ?: return@withLock false
         val ts = timestamp.toString()
-        return if (current != null) {
+        val newestAcked = com.ethora.chat.core.store.ReadMarkers.newestAcked(MessageStore.getMessagesForRoom(chatId))
+        val stored = TimestampUtils.getTimestampFromUnknown(current[chatId])
+        if (!com.ethora.chat.core.store.ReadMarkers.shouldReplace(stored, timestamp, newestAcked)) {
+            return@withLock false
+        }
+        if (current.isNotEmpty()) {
             setChatsPrivateStore(current + (chatId to ts))
         } else {
             val bootstrap = mutableMapOf(chatId to ts)
@@ -1622,6 +1744,7 @@ class XMPPClient(
      * XEP-0184 delivery receipt for a live message. Matches web sendReceivedReceiptStanza.
      */
     fun sendReceivedReceiptStanza(messageId: String, roomJid: String) {
+        if (ChatStore.getConfig()?.disableReadReceipts == true) return
         if (!useWebSocket) return
         webSocketConnection?.sendReceivedReceiptStanza(messageId, roomJid)
     }
@@ -1646,6 +1769,7 @@ class XMPPClient(
      * XEP-0333 read marker. Matches web sendDisplayedMarkerStanza.
      */
     fun sendDisplayedMarkerStanza(messageId: String, roomJid: String) {
+        if (ChatStore.getConfig()?.disableReadReceipts == true || lastReadDisabled()) return
         if (!useWebSocket) return
         webSocketConnection?.sendDisplayedMarkerStanza(messageId, roomJid)
     }
@@ -1671,7 +1795,7 @@ class XMPPClient(
      * Edit message
      * Matches web: editMessageStanza
      */
-    suspend fun editMessage(roomJID: String, messageId: String, newText: String) {
+    suspend fun editMessage(roomJID: String, messageId: String, newText: String, wasUnencrypted: Boolean = false) {
         try {
             if (!isFullyConnected()) {
                 Log.e(TAG, "Cannot edit message: not fully connected")
@@ -1679,7 +1803,7 @@ class XMPPClient(
             }
             
             if (useWebSocket && webSocketConnection != null) {
-                webSocketConnection?.editMessage(roomJID, messageId, newText)
+                webSocketConnection?.editMessage(roomJID, messageId, newText, wasUnencrypted)
             } else {
                 Log.e(TAG, "Edit message not supported for TCP connection")
             }
@@ -1809,7 +1933,7 @@ class XMPPClient(
             override fun connectionClosedOnError(e: Exception?) {
                 Log.e(TAG, "XMPP connection closed on error", e)
                 setStatus(ConnectionStatus.ERROR)
-                handleReconnection()
+                scheduleReconnect()
             }
 
             // Note: reconnectingIn, reconnectionSuccessful, reconnectionFailed 
@@ -1903,21 +2027,192 @@ class XMPPClient(
         pingJob = null
     }
 
+    /** Next automatic reconnect: exponential backoff clamped to 30 s, no attempt limit. */
+    private fun scheduleReconnect() {
+        synchronized(reconnectLock) {
+            if (suppressReconnect || reconnectJob?.isActive == true) return
+            reconnectAttempts++
+            val wait = ReconnectPolicy.delayMs(reconnectAttempts)
+            Log.d(TAG, "Reconnect attempt $reconnectAttempts in ${wait}ms")
+            reconnectJob = scope.launch {
+                delay(wait)
+                synchronized(reconnectLock) { reconnectJob = null }
+                openStream()
+            }
+        }
+    }
+
+    private fun cancelScheduledReconnect() {
+        synchronized(reconnectLock) {
+            reconnectJob?.cancel()
+            reconnectJob = null
+        }
+    }
+
     /**
-     * Handle reconnection
+     * Reconnect now and restart the backoff: the network came back, the app returned to the
+     * foreground, or the stream is a zombie. Debounced, since those signals arrive together.
      */
-    private fun handleReconnection() {
-        if (reconnecting || reconnectAttempts >= maxReconnectAttempts) {
+    fun forceReconnect(reason: String) {
+        val now = System.currentTimeMillis()
+        synchronized(reconnectLock) {
+            if (suppressReconnect) return
+            if (!ReconnectPolicy.canForce(now, lastForcedReconnectAt)) return
+            lastForcedReconnectAt = now
+        }
+        Log.d(TAG, "Forced reconnect: $reason")
+        cancelScheduledReconnect()
+        resetReconnectAttempts(reason)
+        // Replaces a zombie ONLINE or a stuck CONNECTING stream, but not a connect in progress.
+        scope.launch { openStream(replaceSince = now) }
+    }
+
+    /** Pings the server. Any stanza that arrives in time proves the stream is alive. */
+    suspend fun verifyStreamAlive(timeoutMs: Long = ReconnectPolicy.ALIVE_PROBE_TIMEOUT_MS): Boolean {
+        val ws = webSocketConnection ?: return checkOnline()
+        if (!isFullyConnected()) return false
+        val before = ws.lastInboundNanos
+        if (ws.sendPing() == null) return false
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (System.currentTimeMillis() < deadline) {
+            if (ws.lastInboundNanos != before) return true
+            delay(100)
+        }
+        return ws.lastInboundNanos != before
+    }
+
+    /** Safety net for what the socket events miss: a zombie stream, a stuck connect, a silent error. */
+    private fun startWatchdog() {
+        if (watchdogJob?.isActive == true) return
+        watchdogJob = scope.launch {
+            while (true) {
+                delay(ReconnectPolicy.WATCHDOG_INTERVAL_MS)
+                val action = ReconnectPolicy.watchdog(
+                    status = status,
+                    connectingForMs = System.currentTimeMillis() - connectingSince,
+                    suppressed = suppressReconnect,
+                    sendsAwaitingEcho = SendWatchdog.hasAwaiting()
+                )
+                when (action) {
+                    ReconnectPolicy.WatchdogAction.NONE -> Unit
+                    ReconnectPolicy.WatchdogAction.RECONNECT -> forceReconnect("watchdog: $status")
+                    ReconnectPolicy.WatchdogAction.PROBE ->
+                        if (!verifyStreamAlive() && status == ConnectionStatus.ONLINE) forceReconnect("ping unanswered")
+                }
+            }
+        }
+    }
+
+    /** True while the stream is closed because the app is in the background. */
+    val isSuspended: Boolean get() = suspendedForBackground
+
+    /** Closes the stream for the background, so the server switches to push. Undone by [resume]. */
+    fun suspendForBackground() {
+        synchronized(reconnectLock) {
+            if (suspendedForBackground || suppressReconnect) return
+            suspendedForBackground = true
+            suppressReconnect = true
+        }
+        cancelScheduledReconnect()
+        joinSweepJob?.cancel()
+        scope.launch {
+            streamMutex.withLock {
+                // A resume() that won the race keeps its stream.
+                if (!suspendedForBackground) return@withLock
+                webSocketConnection?.disconnect()
+                connection?.disconnect()
+                resetStreamState()
+                setStatus(ConnectionStatus.OFFLINE)
+            }
+        }
+        Log.d(TAG, "Suspended for background")
+    }
+
+    /** Back in the foreground: allow reconnects again and reconnect at once. */
+    fun resume() {
+        synchronized(reconnectLock) {
+            if (!suspendedForBackground) return
+            suspendedForBackground = false
+            suppressReconnect = false
+            lastForcedReconnectAt = 0L
+        }
+        forceReconnect("app foreground")
+    }
+
+    /** Nothing that belonged to the previous stream carries over to the next one. */
+    private fun resetStreamState() {
+        connectionEpoch.incrementAndGet()
+        presencesReady = false
+        joinSweepJob?.cancel()
+        clearPresenceResponseTracking()
+    }
+
+    /** The password was rejected while the API is down: keep the session and try again with backoff. */
+    private fun onAuthRecoveryUnavailable() {
+        webSocketConnection?.disconnect()
+        setStatus(ConnectionStatus.OFFLINE)
+        scheduleReconnect()
+    }
+
+    /** The password was rejected and the server refused to renew it: retry once, then end the session. */
+    private fun onAuthRecoveryExhausted() {
+        authRecoveryFailures += 1
+        setStatus(ConnectionStatus.ERROR)
+        if (!SessionLoss.isLost(authRecoveryFailures)) {
+            scheduleReconnect()
             return
         }
+        suppressReconnect = true
+        cancelScheduledReconnect()
+        LogStore.error(TAG, "XMPP password lost, signing out", category = "xmpp-transport")
+        com.ethora.chat.core.service.LogoutService.performSessionLostLogout()
+    }
 
-        reconnecting = true
-        reconnectJob = scope.launch {
-            delay(reconnectDelay * (reconnectAttempts + 1))
-            reconnectAttempts++
-            reconnecting = false
-            initializeClient()
+    private fun enqueueOutboundSend(id: String, roomJid: String, send: suspend (XMPPClient) -> String?) {
+        val item = OutboundSendQueue.Item(id, roomJid, System.currentTimeMillis(), send = send)
+        OutboundSendQueue.enqueue(item)
+        LogStore.info(TAG, "Send buffered until the stream is back room=$roomJid id=$id", category = "xmpp-send")
+        scope.launch {
+            delay(item.ttlMs)
+            OutboundSendQueue.takeExpired(id, System.currentTimeMillis())?.let {
+                failBufferedSend(it, SendWatchdog.FAIL_NO_CONNECTION)
+            }
         }
+        if (isFullyConnected()) flushOutboundSends()
+    }
+
+    /** Replays the buffered sends in order on the live stream. */
+    private fun flushOutboundSends() {
+        scope.launch {
+            flushMutex.withLock {
+                while (isFullyConnected()) {
+                    val item = OutboundSendQueue.poll(System.currentTimeMillis()) ?: break
+                    val sent = runCatching { item.send(this@XMPPClient) }.getOrNull()
+                    if (sent != null) continue
+                    // The stream dropped under the replay: keep its place in the window.
+                    if (!isFullyConnected()) {
+                        OutboundSendQueue.requeueFirst(item)
+                        // Its expiry timer may have fired while the replay was running.
+                        OutboundSendQueue.takeExpired(item.id, System.currentTimeMillis())
+                            ?.let { failBufferedSend(it, SendWatchdog.FAIL_NO_CONNECTION) }
+                    } else {
+                        failBufferedSend(item, "Failed to send message")
+                    }
+                }
+            }
+        }
+    }
+
+    private fun failBufferedSend(item: OutboundSendQueue.Item, reason: String) {
+        if (!com.ethora.chat.core.store.MessageStore.markSendFailedIfStillPending(item.roomJid, item.id)) return
+        com.ethora.chat.core.store.ChatEventDispatcher.emit(
+            com.ethora.chat.core.config.ChatEvent.MessageFailed(
+                roomJid = item.roomJid,
+                messageType = com.ethora.chat.core.config.MessageType.TEXT,
+                error = IllegalStateException(reason),
+                metadata = mapOf("messageId" to item.id)
+            )
+        )
     }
 
     /**
@@ -1936,6 +2231,7 @@ class XMPPClient(
     fun cleanup() {
         disconnect()
         scope.cancel()
+        setStatus(ConnectionStatus.OFFLINE)
     }
 }
 

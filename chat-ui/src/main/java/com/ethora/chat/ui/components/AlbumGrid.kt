@@ -2,12 +2,16 @@ package com.ethora.chat.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -15,12 +19,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.ethora.chat.core.models.IndexedAttachment
 import com.ethora.chat.core.models.MessageAttachment
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.chatPalette
 
 /** Album shapes, as on web (helpers/albumLayout.ts). */
 internal enum class AlbumKind { FULL, PAIR, HERO, QUAD }
@@ -38,63 +47,65 @@ internal object AlbumLayouts {
     }
 }
 
-private val GRID_WIDTH = 260.dp
 private val GAP = 3.dp
 
 /**
- * Album of the visual attachments (images and videos) of one message.
- * [onTileClick] receives the index of the tapped attachment in the message's list.
+ * Album of the pictures and videos of one message: two side by side, one large and two small, or
+ * a square of four with "+N" on the last. [onTileClick] receives the attachment's index in the
+ * message.
  */
 @Composable
 fun AlbumGrid(
     tiles: List<IndexedAttachment>,
     onTileClick: (Int) -> Unit,
     modifier: Modifier = Modifier
+) = AlbumGrid(tiles, onTileClick, modifier, uploads = emptyList(), onRetry = null)
+
+@Composable
+internal fun AlbumGrid(
+    tiles: List<IndexedAttachment>,
+    onTileClick: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    uploads: List<UploadState?>,
+    onRetry: (() -> Unit)?
 ) {
     val layout = AlbumLayouts.forCount(tiles.size)
     val shown = tiles.take(layout.visible)
-    val overflow = layout.hidden
+    val width = fitMediaDimensions(0f, 0f, LocalConfiguration.current.screenWidthDp.toFloat()).first
+    val spaced = Arrangement.spacedBy(GAP)
 
     @Composable
     fun tile(position: Int, tileModifier: Modifier) {
         val item = shown[position]
-        val isLast = position == shown.lastIndex
         AlbumTile(
             attachment = item.attachment,
-            overlayText = if (isLast && overflow > 0) "+$overflow" else null,
+            hidden = if (position == shown.lastIndex) layout.hidden else 0,
+            upload = uploads.getOrNull(item.index),
+            onRetry = onRetry,
             onClick = { onTileClick(item.index) },
             modifier = tileModifier
         )
     }
 
-    Column(
-        modifier = modifier
-            .width(GRID_WIDTH)
-            .clip(RoundedCornerShape(12.dp))
-    ) {
+    Box(modifier.width(width.dp).clip(RoundedCornerShape(10.dp))) {
+        val half = Modifier.fillMaxHeight()
         when (layout.kind) {
-            AlbumKind.FULL -> {
-                if (shown.isNotEmpty()) tile(0, Modifier.fillMaxWidth().aspectRatio(4f / 3f))
+            AlbumKind.FULL -> if (shown.isNotEmpty()) tile(0, Modifier.fillMaxWidth().aspectRatio(4f / 3f))
+            AlbumKind.PAIR -> Row(Modifier.fillMaxWidth().aspectRatio(2f), spaced) {
+                tile(0, half.weight(1f))
+                tile(1, half.weight(1f))
             }
-            AlbumKind.PAIR -> Row(Modifier.fillMaxWidth().height(150.dp), horizontalArrangement = Arrangement.spacedBy(GAP)) {
-                tile(0, Modifier.weight(1f).fillMaxHeight())
-                tile(1, Modifier.weight(1f).fillMaxHeight())
-            }
-            AlbumKind.HERO -> Row(Modifier.fillMaxWidth().height(220.dp), horizontalArrangement = Arrangement.spacedBy(GAP)) {
-                tile(0, Modifier.weight(2f).fillMaxHeight())
-                Column(Modifier.weight(1f).fillMaxHeight(), verticalArrangement = Arrangement.spacedBy(GAP)) {
+            AlbumKind.HERO -> Row(Modifier.fillMaxWidth().aspectRatio(4f / 3f), spaced) {
+                tile(0, half.weight(2f))
+                Column(half.weight(1f), spaced) {
                     tile(1, Modifier.weight(1f).fillMaxWidth())
                     tile(2, Modifier.weight(1f).fillMaxWidth())
                 }
             }
-            AlbumKind.QUAD -> Column(Modifier.fillMaxWidth().height(260.dp), verticalArrangement = Arrangement.spacedBy(GAP)) {
-                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(GAP)) {
-                    tile(0, Modifier.weight(1f).fillMaxHeight())
-                    tile(1, Modifier.weight(1f).fillMaxHeight())
-                }
-                Row(Modifier.weight(1f).fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(GAP)) {
-                    tile(2, Modifier.weight(1f).fillMaxHeight())
-                    tile(3, Modifier.weight(1f).fillMaxHeight())
+            AlbumKind.QUAD -> Column(Modifier.fillMaxWidth().aspectRatio(1f), spaced) {
+                for (row in 0..1) Row(Modifier.weight(1f).fillMaxWidth(), spaced) {
+                    tile(row * 2, half.weight(1f))
+                    tile(row * 2 + 1, half.weight(1f))
                 }
             }
         }
@@ -104,24 +115,22 @@ fun AlbumGrid(
 @Composable
 private fun AlbumTile(
     attachment: MessageAttachment,
-    overlayText: String?,
+    hidden: Int,
+    upload: UploadState?,
+    onRetry: (() -> Unit)?,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier
 ) {
-    val previewSource = if (attachment.isImage) {
-        attachment.locationPreview?.takeIf { it.isNotBlank() } ?: attachment.location
-    } else {
-        attachment.locationPreview?.takeIf { it.isNotBlank() }
-    }
-    val imageUrl = rememberSecureFileUrl(previewSource)
+    val t = rememberChatTranslator()
+    val preview = attachment.locationPreview?.takeIf { it.isNotBlank() }
+    val model = coilModelFor(rememberSecureFileUrl(preview ?: attachment.location.takeIf { attachment.isImage }))
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(3.dp))
-            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .background(if (attachment.isVideo) Color.Black else chatPalette().surfaceSecondary)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.Center
     ) {
-        val model = coilModelFor(imageUrl)
         if (model != null) {
             AsyncImage(
                 model = model,
@@ -130,26 +139,21 @@ private fun AlbumTile(
                 contentScale = ContentScale.Crop
             )
         }
-        if (attachment.isVideo) {
-            Icon(
-                imageVector = Icons.Default.PlayArrow,
-                contentDescription = "Video",
-                tint = Color.White,
-                modifier = Modifier.size(36.dp)
-            )
-        }
-        if (overlayText != null) {
-            Box(
-                modifier = Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.5f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = overlayText,
-                    color = Color.White,
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 22.sp
-                )
+        when {
+            hidden > 0 -> {
+                val label = t("attachment.moreLabel", mapOf("count" to hidden))
+                Box(
+                    Modifier.fillMaxSize().background(Color(0x80080C18)).semantics { contentDescription = label },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        t("attachment.moreCount", mapOf("count" to hidden)),
+                        color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 28.sp
+                    )
+                }
             }
+            upload != null -> UploadOverlay(upload, onRetry)
+            attachment.isVideo -> PlayBadge(t("media.videoPlay"))
         }
     }
 }

@@ -1,40 +1,81 @@
 package com.ethora.chat.ui.components
 
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.luminance
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import coil3.compose.AsyncImage
-import com.ethora.chat.core.models.Room
+import androidx.compose.ui.unit.sp
+import com.ethora.chat.core.config.isMessageSearchEnabled
 import com.ethora.chat.core.config.isUserBlockEnabled
+import com.ethora.chat.core.models.Room
 import com.ethora.chat.core.models.RoomMember
+import com.ethora.chat.core.models.RoomType
+import com.ethora.chat.core.models.User
+import com.ethora.chat.core.networking.RoomManagementAPIHelper
+import com.ethora.chat.core.service.LogoutService
+import com.ethora.chat.core.store.BlockedUsers
+import com.ethora.chat.core.store.ChatStore
+import com.ethora.chat.core.store.ChatToasts
+import com.ethora.chat.core.store.JumpRequestStore
+import com.ethora.chat.core.store.PendingJumpPreview
+import com.ethora.chat.core.store.RoomActions
 import com.ethora.chat.core.store.RoomManagementLogic
+import com.ethora.chat.core.store.RoomRemoval
 import com.ethora.chat.core.store.RoomStore
+import com.ethora.chat.core.store.SuspendedPeers
 import com.ethora.chat.core.store.UserStore
 import com.ethora.chat.core.xmpp.XMPPClient
 import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import com.ethora.chat.ui.styling.chatPalette
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
-import com.ethora.chat.ui.styling.LocalChatThemeOverrides
-import java.text.SimpleDateFormat
-import java.util.*
+import java.text.DateFormat
+import java.util.Date
+
+/** Members listed per step; the rest sits behind "Show more". */
+internal const val MEMBER_PAGE_SIZE = 50
+
+private enum class InfoTab { MEMBERS, MEDIA }
+
+/** Known members first, then everyone the server's directory adds; one row per person. */
+internal fun mergeMembers(known: List<RoomMember>, directory: List<RoomMember>): List<RoomMember> =
+    (known + directory).distinctBy { member -> BlockedUsers.keyOf(member.xmppUsername).ifEmpty { member.id } }
 
 /**
- * Chat info screen - displays room information and members
+ * Chat profile (RN `ChatProfileModal`): picture, quick actions, description, members and media.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatInfoScreen(
     room: Room,
@@ -43,499 +84,508 @@ fun ChatInfoScreen(
     xmppClient: XMPPClient? = null
 ) {
     val t = rememberChatTranslator()
-    val liveRoom by RoomStore.rooms.collectAsState()
-    // The stored copy follows member changes (add, remove, presence) while this screen is open.
-    val shown = liveRoom.firstOrNull { it.jid == room.jid } ?: room
-    val canManage = RoomManagementLogic.canManageMembers(shown)
-    val myXmpp = UserStore.currentUser.value?.xmppUsername?.substringBefore("@")
-    val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    fun toast(message: String) { scope.launch { snackbar.showSnackbar(message) } }
-    val config by com.ethora.chat.core.store.ChatStore.config.collectAsState()
-    val canManageRoom = RoomManagementLogic.canManageRoom(shown, config?.disableRoomConfig == true)
+    val context = LocalContext.current
+    val rooms by RoomStore.rooms.collectAsState()
+    val config by ChatStore.config.collectAsState()
+    val me by UserStore.currentUser.collectAsState()
+    val suspended by SuspendedPeers.suspended.collectAsState()
+    // The stored copy follows member changes (add, remove, presence) while this screen is open.
+    val shown = rooms.firstOrNull { it.jid == room.jid } ?: room
+    val flags = config?.disableChatInfo
+    val myXmpp = me?.xmppUsername
+    val title = shown.title.ifBlank { shown.name.ifBlank { shown.jid.substringBefore("@") } }
     val peer = RoomManagementLogic.privatePeer(shown, myXmpp)
-    val avatarUrl = RoomManagementLogic.roomAvatar(shown, myXmpp)
+    val canEditIcon = RoomManagementLogic.canEditIcon(shown, config)
+    val canManageRoom = RoomManagementLogic.canManageRoom(shown, config?.disableRoomConfig == true)
+    val showReport = RoomManagementLogic.showReport(shown, config)
+    val hasIcon = !shown.icon.isNullOrBlank() && shown.icon != "none"
+
+    var tab by remember { mutableStateOf(InfoTab.MEMBERS) }
+    var memberQuery by remember { mutableStateOf<String?>(null) }
+    var searching by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf(false) }
-    var titleDraft by remember { mutableStateOf("") }
-    var descriptionDraft by remember { mutableStateOf("") }
-    var saving by remember { mutableStateOf(false) }
+    var reporting by remember { mutableStateOf(false) }
+    var leaving by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var deleting by remember { mutableStateOf(false) }
     var confirmBlock by remember { mutableStateOf(false) }
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val pickPicture = androidx.activity.compose.rememberLauncherForActivityResult(
-        androidx.activity.result.contract.ActivityResultContracts.GetContent()
-    ) { uri ->
-        if (uri != null) scope.launch {
-            val ok = RoomPicture.replace(context, uri, shown)
-            if (!ok) toast(t("toast.failedToUpdateChat"))
+    var addingMembers by remember { mutableStateOf(false) }
+    var memberToRemove by remember { mutableStateOf<RoomMember?>(null) }
+    val scroll = rememberScrollState()
+
+    BackHandler(onBack = onBack)
+    // A member's profile opened from here asked for this very chat.
+    LaunchedEffect(Unit) { if (RoomOpener.takeCloseInfo(room.jid)) onBack() }
+
+    // The room list carries only the first members of a big chat: load the rest once.
+    val known = shown.members.orEmpty()
+    var directory by remember(shown.jid) { mutableStateOf<List<RoomMember>>(emptyList()) }
+    var directoryLoading by remember(shown.jid) { mutableStateOf(false) }
+    val truncated = shown.type != RoomType.PRIVATE && shown.usersCnt > known.size
+    LaunchedEffect(shown.jid, truncated) {
+        if (!truncated || directory.isNotEmpty() || flags?.hideMembers == true) return@LaunchedEffect
+        directoryLoading = true
+        try {
+            directory = RoomManagementAPIHelper.getAllMembers(shown.jid.substringBefore('@')) { directory = it }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("ChatInfoScreen", "Member directory failed", e)
+        } finally {
+            directoryLoading = false
         }
     }
-    var showReport by remember { mutableStateOf(false) }
-    var showAddMember by remember { mutableStateOf(false) }
-    var memberToRemove by remember { mutableStateOf<RoomMember?>(null) }
-    val overrides = LocalChatThemeOverrides.current
-    val screenBg = overrides.chatBackground ?: MaterialTheme.colorScheme.background
-    val headerBg = overrides.headerBackground ?: MaterialTheme.colorScheme.surface
-    val headerContentColor = if (headerBg.luminance() > 0.5f) Color.Black else Color.White
-    val cardBg = overrides.outgoingBubbleBackground
-        ?: MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f)
-    val cardText = overrides.outgoingBubbleText
-        ?: if (cardBg.luminance() > 0.5f) Color.Black else Color.White
-    val onScreenBg = if (screenBg.luminance() > 0.5f) Color.Black else Color.White
+    val members = remember(known, directory) { mergeMembers(known, directory) }
+    val memberCount = RoomManagementLogic.memberCount(shown, members.size)
 
-    Scaffold(
-        containerColor = screenBg,
-        snackbarHost = { SnackbarHost(snackbar) },
-        topBar = {
-            TopAppBar(
-                title = {
-                    val headerText = room.title.ifBlank { room.name.ifBlank { room.jid.substringBefore("@") } }
-                    Text(text = headerText, maxLines = 1)
-                },
-                navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(
-                            imageVector = Icons.Default.ArrowBack,
-                            contentDescription = "Back"
+    val pickPicture = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) scope.launch {
+            if (RoomPicture.replace(context, uri, shown)) ChatToasts.showKey("toast.roomImageUpdated", isSuccess = true)
+            else ChatToasts.showKey("toast.failedToUploadImage", isError = true)
+        }
+    }
+
+    // Searches this chat's messages; without message search it looks through the members instead.
+    val openSearch: (() -> Unit)? = when {
+        isMessageSearchEnabled(config) -> ({ searching = true })
+        flags?.hideMembers != true -> ({
+            tab = InfoTab.MEMBERS
+            memberQuery = memberQuery.orEmpty()
+        })
+        else -> null
+    }
+    val searchAction = openSearch?.let { ProfileAction(ChatIcons.Search, t("action.search"), onClick = it) }
+    val reportAction = ProfileAction(ChatIcons.Report, t("action.report")) { reporting = true }
+    val leaveAction = ProfileAction(ChatIcons.Leave, t("action.leave")) { leaving = true }
+    val canLeave = RoomManagementLogic.canLeaveRoom(shown.jid, config?.defaultRooms)
+    val muted = shown.muted == true
+    val muteAction = ProfileAction(
+        if (muted) ChatIcons.Bell else ChatIcons.BellOff,
+        t(if (muted) "action.unmute" else "action.mute")
+    ) { scope.launch { RoomActions.toggleMute(shown.jid) } }
+
+    ProfileScaffold(
+        title = title,
+        subtitle = if (config?.disableUserCount == true) null else t(
+            if (memberCount == 1) "modal.chatProfile.memberCountSingular" else "modal.chatProfile.memberCountPlural",
+            mapOf("count" to memberCount)
+        ),
+        imageUrl = RoomManagementLogic.roomAvatar(shown, myXmpp),
+        onBack = onBack,
+        modifier = modifier,
+        scroll = scroll,
+        titleBadge = if (peer != null && peer.xmppUsername.orEmpty().substringBefore('@') in suspended) {
+            { SuspendedBadge() }
+        } else null,
+        actions = buildList {
+            if (config?.disableRoomMute != true) add(muteAction)
+            searchAction?.let(::add)
+            if (canLeave) add(leaveAction)
+            if (showReport) add(reportAction)
+        },
+        menu = { collapsed ->
+            if (flags?.disableRoomMenu == true) emptyList() else buildList {
+                if (canManageRoom) add(ProfileAction(ChatIcons.Edit, t("action.edit")) { editing = true })
+                if (canEditIcon) {
+                    add(
+                        ProfileAction(ChatIcons.AddPhoto, t(if (hasIcon) "action.changePhoto" else "action.addPhoto")) {
+                            pickPicture.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
+                    )
+                    if (hasIcon) {
+                        add(
+                            ProfileAction(ChatIcons.Delete, t("modal.chatProfile.removePhoto")) {
+                                scope.launch {
+                                    if (!RoomPicture.remove(shown)) ChatToasts.showKey("toast.failedToUpdateChat", isError = true)
+                                }
+                            }
                         )
                     }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = headerBg,
-                    titleContentColor = headerContentColor,
-                    navigationIconContentColor = headerContentColor,
-                    actionIconContentColor = headerContentColor
-                )
+                }
+                if (collapsed) {
+                    if (config?.disableRoomMute != true) add(muteAction)
+                    searchAction?.let(::add)
+                    if (canLeave) add(leaveAction)
+                }
+                if (showReport) add(reportAction)
+                if (peer != null && config.isUserBlockEnabled()) {
+                    add(ProfileAction(ChatIcons.Block, t("action.block"), destructive = true) { confirmBlock = true })
+                }
+                if (canManageRoom) {
+                    add(ProfileAction(ChatIcons.Delete, t("action.deleteAndLeave"), destructive = true) { confirmDelete = true })
+                }
+            }
+        }
+    ) {
+        if (flags?.disableDescription != true) {
+            ProfileFact(t("modal.chatProfile.description"), shown.description?.takeIf { it.isNotBlank() } ?: "—")
+        }
+        if (flags?.disableType != true) {
+            ProfileFact(
+                t("modal.chatProfile.chatType"),
+                when (shown.type) {
+                    RoomType.PUBLIC -> t("modal.chatProfile.typePublic")
+                    RoomType.GROUP -> t("modal.chatProfile.typeGroup")
+                    RoomType.PRIVATE -> t("modal.chatProfile.typePrivate")
+                    null -> "—"
+                }
             )
         }
-    ) { paddingValues ->
-        LazyColumn(
-            modifier = modifier
-                .fillMaxSize()
-                .padding(paddingValues),
-            contentPadding = PaddingValues(16.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp)
-        ) {
-            // Room icon and name
-            item {
-                Column(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    // Room icon/avatar
-                    Surface(
-                        modifier = Modifier.size(128.dp),
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        shadowElevation = 4.dp
-                    ) {
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        val roomIcon = avatarUrl
-                        if (roomIcon != null) {
-                            AsyncImage(
-                                model = com.ethora.chat.core.networking.SecureFileUrl.withFileToken(roomIcon),
-                                contentDescription = room.name,
-                                modifier = Modifier.fillMaxSize(),
-                                contentScale = ContentScale.Crop
-                            )
-                        } else {
-                            Text(
-                                text = room.name.take(1).uppercase(),
-                                style = MaterialTheme.typography.displayMedium.copy(
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                    }
-                    
-                    if (canManageRoom) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(onClick = { pickPicture.launch("image/*") }) {
-                                Text(t(if (avatarUrl != null) "action.changePhoto" else "action.addPhoto"))
-                            }
-                            if (!shown.icon.isNullOrBlank() && shown.icon != "none") {
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        if (!RoomPicture.remove(shown)) toast(t("toast.failedToUpdateChat"))
-                                    }
-                                }) { Text(t("action.removePhoto")) }
+        ProfileCard {
+            val showMembers = flags?.hideMembers != true
+            if (showMembers) {
+                ProfileTabs(
+                    tabs = listOf(
+                        InfoTab.MEMBERS to t("modal.chatProfile.membersLabel", mapOf("count" to memberCount)),
+                        InfoTab.MEDIA to t("modal.chatProfile.media")
+                    ),
+                    active = tab,
+                    onPick = { tab = it },
+                    trailing = {
+                        if (tab == InfoTab.MEMBERS && memberQuery == null) {
+                            Box(
+                                Modifier.padding(bottom = 6.dp).size(32.dp).clickable { memberQuery = "" },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(ChatIcons.Search, t("search.members"), Modifier.size(18.dp), tint = chatPalette().textSecondary)
                             }
                         }
                     }
-
-                    // Room name (web: title, else name), editable by a moderator (F15)
-                    if (editing) {
-                        OutlinedTextField(
-                            value = titleDraft,
-                            onValueChange = { titleDraft = it.take(120) },
-                            label = { Text(t("modal.chatProfile.chatName")) },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        if (config?.disableChatInfo?.disableDescription != true) {
-                            OutlinedTextField(
-                                value = descriptionDraft,
-                                onValueChange = { descriptionDraft = it.take(2000) },
-                                label = { Text(t("modal.chatProfile.description")) },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            TextButton(enabled = !saving, onClick = { editing = false }) { Text(t("action.cancel")) }
-                            Button(enabled = !saving && titleDraft.isNotBlank(), onClick = {
-                                saving = true
-                                scope.launch {
-                                    val withDescription = config?.disableChatInfo?.disableDescription != true
-                                    val ok = runCatching {
-                                        com.ethora.chat.core.networking.RoomManagementAPIHelper.patchRoom(
-                                            chatName = shown.jid.substringBefore('@'),
-                                            title = titleDraft.trim(),
-                                            description = descriptionDraft.trim().takeIf { withDescription }
-                                        )
-                                    }.isSuccess
-                                    saving = false
-                                    if (ok) {
-                                        RoomStore.updateRoom(
-                                            shown.copy(
-                                                title = titleDraft.trim(),
-                                                description = if (withDescription) descriptionDraft.trim() else shown.description
-                                            )
-                                        )
-                                        editing = false
-                                        toast(t("toast.chatInfoUpdated"))
-                                    } else {
-                                        toast(t("toast.failedToUpdateChat"))
-                                    }
-                                }
-                            }) { Text(t("action.save")) }
-                        }
-                    } else {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = shown.title.ifBlank { shown.name },
-                                style = MaterialTheme.typography.headlineMedium.copy(
-                                    fontWeight = FontWeight.Bold
-                                ),
-                                color = onScreenBg
-                            )
-                            if (peer != null && com.ethora.chat.core.store.SuspendedPeers.isSuspended(peer.xmppUsername)) {
-                                SuspendedBadge(modifier = Modifier.padding(start = 8.dp))
-                            }
-                        }
-                        if (canManageRoom) {
-                            TextButton(onClick = {
-                                titleDraft = shown.title.ifBlank { shown.name }
-                                descriptionDraft = shown.description.orEmpty()
-                                editing = true
-                            }) {
-                                Icon(Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(t("action.editProfile"))
-                            }
-                        }
-                    }
-
-                    // Member count
-                    Text(
-                        text = "${room.usersCnt} ${if (room.usersCnt == 1) "member" else "members"}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = onScreenBg.copy(alpha = 0.7f)
-                    )
-                }
+                )
+            } else {
+                Text(
+                    t("modal.chatProfile.media"),
+                    color = chatPalette().textSecondary,
+                    fontSize = 14.sp,
+                    modifier = Modifier.padding(bottom = 12.dp)
+                )
             }
-            
-            // Description
-            val roomDescription = room.description
-            if (!roomDescription.isNullOrBlank()) {
-                item {
-                    InfoCard(
-                        label = "Description",
-                        value = roomDescription,
-                        cardColor = cardBg,
-                        textColor = cardText
-                    )
-                }
-            }
-            
-            // Report the chat (any member but a moderator, web F14)
-            if (RoomManagementLogic.canReport(shown)) {
-                item {
-                    OutlinedButton(
-                        onClick = { showReport = true },
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(t("modal.report.chatTitle")) }
-                }
-            }
-            // Block the other person of a 1:1 chat (web F8)
-            if (peer != null && config.isUserBlockEnabled()) {
-                item {
-                    OutlinedButton(onClick = { confirmBlock = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text(t("action.block"), color = MaterialTheme.colorScheme.error)
-                    }
-                }
-            }
-            // Delete chat: moderators of group and public rooms (web F14)
-            if (canManageRoom) {
-                item {
-                    OutlinedButton(
-                        onClick = { confirmDelete = true },
-                        modifier = Modifier.fillMaxWidth(),
-                        border = androidx.compose.foundation.BorderStroke(1.dp, MaterialTheme.colorScheme.error)
-                    ) { Text(t("action.deleteChat"), color = MaterialTheme.colorScheme.error) }
-                }
-            }
-
-            // Members list
-            val roomMembers = shown.members
-            if (canManage) {
-                item {
-                    Button(onClick = { showAddMember = true }, modifier = Modifier.fillMaxWidth()) {
-                        Text(t("action.addMembers"))
-                    }
-                }
-            }
-            if (roomMembers != null && roomMembers.isNotEmpty()) {
-                item {
-                    Text(
-                        text = "Members",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.SemiBold
-                        ),
-                        color = onScreenBg,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                }
-                
-                items(roomMembers) { member ->
-                    val isSelf = member.xmppUsername?.substringBefore("@") == myXmpp
-                    MemberItem(
-                        member = member,
-                        cardColor = cardBg,
-                        textColor = cardText,
-                        onRemove = if (canManage && !isSelf && !member.xmppUsername.isNullOrBlank()) {
-                            { memberToRemove = member }
-                        } else null
-                    )
-                }
+            if (!showMembers || tab == InfoTab.MEDIA) {
+                RoomMediaGrid(shown, xmppClient ?: LogoutService.peekXMPPClient())
+            } else {
+                MemberList(
+                    members = members,
+                    loadingAll = directoryLoading,
+                    query = memberQuery,
+                    onQueryChange = { memberQuery = it },
+                    onAdd = if (RoomManagementLogic.canManageMembers(shown)) ({ addingMembers = true }) else null,
+                    onOpen = if (flags?.disableMemberTap == true || config?.disableProfilesInteractions == true) null
+                    else { member -> UserStore.setSelectedUser(userOf(member)) },
+                    canRemove = { RoomManagementLogic.canRemoveMember(shown, it, myXmpp) },
+                    onRemove = { memberToRemove = it }
+                )
             }
         }
     }
 
+    if (searching) {
+        MessageSearchDialog(
+            currentRoom = shown,
+            rooms = rooms,
+            myXmppUsername = myXmpp,
+            canOpenOtherRooms = false,
+            onDismiss = { searching = false },
+            onOpenHit = { hit, target ->
+                searching = false
+                JumpRequestStore.request(
+                    roomJid = target.jid,
+                    ids = listOf(hit.stanzaId, hit.messageId),
+                    createdAt = hit.createdAt,
+                    body = hit.body,
+                    preview = PendingJumpPreview(target.jid, "", hit.body, hit.createdAt)
+                )
+                onBack()
+            }
+        )
+    }
+    if (editing) EditChatDialog(shown, withDescription = flags?.disableDescription != true) { editing = false }
     if (confirmBlock && peer != null) {
         BlockUserDialog(
             peer = peer.xmppUsername.orEmpty(),
-            displayName = listOfNotNull(peer.firstName, peer.lastName).joinToString(" ").ifBlank { peer.name.orEmpty() },
+            displayName = RoomManagementLogic.memberName(peer) ?: title,
             roomJidForReport = shown.jid,
             onDismiss = { confirmBlock = false },
             onBlocked = onBack
         )
     }
     if (confirmDelete) {
-        AlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text(t("modal.deleteChat.title")) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirmDelete = false
-                    scope.launch {
-                        val ok = runCatching {
-                            com.ethora.chat.core.networking.RoomManagementAPIHelper.deleteRoom(shown.jid.substringBefore('@'))
-                        }.isSuccess
-                        if (ok) {
-                            RoomStore.removeRoom(shown.jid)
-                            com.ethora.chat.core.store.RoomRemoval.notifyRemoved(shown.jid)
-                            onBack()
-                        } else {
-                            toast(t("toast.error"))
-                        }
+        ChatConfirmDialog(
+            title = t("modal.deleteChat.title"),
+            message = null,
+            confirmText = t("action.delete"),
+            danger = true,
+            busy = deleting,
+            onConfirm = {
+                deleting = true
+                scope.launch {
+                    val deleted = try {
+                        RoomManagementAPIHelper.deleteRoom(shown.jid.substringBefore('@'))
+                        true
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        android.util.Log.w("ChatInfoScreen", "Deleting the chat failed", e)
+                        false
                     }
-                }) { Text(t("action.delete"), color = MaterialTheme.colorScheme.error) }
+                    deleting = false
+                    confirmDelete = false
+                    if (deleted) {
+                        RoomStore.removeRoom(shown.jid)
+                        RoomRemoval.notifyRemoved(shown.jid)
+                        onBack()
+                    } else {
+                        ChatToasts.showKey("toast.error", isError = true)
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(t("action.cancel")) } }
+            onDismiss = { confirmDelete = false }
         )
     }
-
-    if (showReport) {
-        ReportRoomDialog(
-            room = shown,
-            onDismiss = { showReport = false },
-            onResult = { ok -> toast(if (ok) t("toast.reportSent") else t("toast.reportFailed")) }
-        )
-    }
-    if (showAddMember) {
+    if (reporting) ReportRoomDialog(room = shown, onDismiss = { reporting = false })
+    if (leaving) LeaveRoomDialog(room = shown, onDismiss = { leaving = false }, onLeft = onBack)
+    if (addingMembers) {
         AddMemberDialog(
             room = shown,
             xmppClient = xmppClient,
-            onDismiss = { showAddMember = false },
-            onResult = { message, _ -> toast(message) }
+            onDismiss = { addingMembers = false },
+            onResult = { message, ok -> ChatToasts.show(ChatToasts.Toast(message, isError = !ok, isSuccess = ok)) }
         )
     }
     memberToRemove?.let { member ->
-        val name = member.name
-            ?: "${member.firstName ?: ""} ${member.lastName ?: ""}".trim().ifBlank { member.xmppUsername.orEmpty() }
         RemoveMemberDialog(
             room = shown,
             xmppUsername = member.xmppUsername.orEmpty(),
-            displayName = name,
+            displayName = RoomManagementLogic.memberName(member) ?: member.xmppUsername.orEmpty(),
             onDismiss = { memberToRemove = null },
-            onResult = { message, _ -> toast(message) }
+            onResult = { message, ok ->
+                if (ok) directory = directory.filterNot { BlockedUsers.keyOf(it.xmppUsername) == BlockedUsers.keyOf(member.xmppUsername) }
+                ChatToasts.show(ChatToasts.Toast(message, isError = !ok, isSuccess = ok))
+            }
         )
     }
 }
 
-/**
- * Info card component
- */
+internal fun userOf(member: RoomMember): User = User(
+    id = member.id,
+    name = RoomManagementLogic.memberName(member),
+    firstName = member.firstName,
+    lastName = member.lastName,
+    profileImage = member.profileImage,
+    description = member.description,
+    xmppUsername = member.xmppUsername,
+    userJID = member.xmppUsername
+)
+
 @Composable
-private fun InfoCard(
-    label: String,
-    value: String,
-    cardColor: Color,
-    textColor: Color,
-    modifier: Modifier = Modifier
+private fun MemberList(
+    members: List<RoomMember>,
+    loadingAll: Boolean,
+    query: String?,
+    onQueryChange: (String?) -> Unit,
+    onAdd: (() -> Unit)?,
+    onOpen: ((RoomMember) -> Unit)?,
+    canRemove: (RoomMember) -> Boolean,
+    onRemove: (RoomMember) -> Unit
 ) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = cardColor
-    ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    if (onAdd != null) {
+        Row(
+            Modifier.fillMaxWidth().clickable(onClick = onAdd).padding(bottom = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelMedium,
-                color = textColor.copy(alpha = 0.7f)
+            Icon(ChatIcons.AddNew, null, Modifier.size(24.dp), tint = palette.icon)
+            Text(t("modal.chatProfile.addMembers"), color = palette.text, fontSize = 16.sp, fontWeight = FontWeight.Medium)
+        }
+        HorizontalDivider(Modifier.padding(bottom = 10.dp), thickness = 0.5.dp, color = palette.border)
+    }
+    if (query != null) {
+        val focus = remember { FocusRequester() }
+        LaunchedEffect(Unit) { focus.requestFocus() }
+        BackHandler { onQueryChange(null) }
+        Row(
+            Modifier.fillMaxWidth().padding(bottom = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ChatSearchField(
+                value = query,
+                onValueChange = onQueryChange,
+                placeholder = t("search.members"),
+                modifier = Modifier.weight(1f),
+                fieldModifier = Modifier.focusRequester(focus)
             )
+            Box(Modifier.size(32.dp).clickable { onQueryChange(null) }, contentAlignment = Alignment.Center) {
+                Icon(ChatIcons.Close, t("action.close"), Modifier.size(18.dp), tint = palette.textSecondary)
+            }
+        }
+    }
+    val needle = query.orEmpty().trim().lowercase()
+    val matching = remember(members, needle) {
+        if (needle.isEmpty()) members
+        else members.filter { RoomManagementLogic.memberName(it).orEmpty().lowercase().contains(needle) }
+    }
+    var visibleCount by remember(needle) { mutableIntStateOf(MEMBER_PAGE_SIZE) }
+    if (loadingAll) Note(t("modal.chatProfile.membersLoadingAll"), spinner = true)
+    if (matching.isEmpty() && !loadingAll) {
+        Note(t(if (members.isEmpty()) "modal.chatProfile.membersUnavailable" else "search.noResults"))
+    }
+    matching.take(visibleCount).forEachIndexed { index, member ->
+        if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = palette.divider)
+        MemberRow(member, onOpen, if (canRemove(member)) ({ onRemove(member) }) else null)
+    }
+    val hidden = matching.size - visibleCount
+    if (hidden > 0) {
+        Text(
+            t("modal.chatProfile.membersShowMore", mapOf("count" to minOf(hidden, MEMBER_PAGE_SIZE))),
+            color = palette.text,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().clickable { visibleCount += MEMBER_PAGE_SIZE }.padding(vertical = 14.dp)
+        )
+    }
+}
+
+@Composable
+private fun Note(text: String, spinner: Boolean = false) {
+    val palette = chatPalette()
+    Row(
+        Modifier.fillMaxWidth().padding(vertical = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (spinner) CircularProgressIndicator(Modifier.size(16.dp), color = palette.textSecondary, strokeWidth = 2.dp)
+        Text(text, color = palette.textSecondary, fontSize = 14.sp)
+    }
+}
+
+@Composable
+private fun MemberRow(member: RoomMember, onOpen: ((RoomMember) -> Unit)?, onRemove: (() -> Unit)?) {
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    val name = RoomManagementLogic.memberName(member) ?: t("user.unknown")
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(if (onOpen != null) Modifier.clickable { onOpen(member) } else Modifier)
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        ChatAvatar(name = name, imageUrl = member.profileImage, size = 40.dp)
+        Column(Modifier.weight(1f)) {
             Text(
-                text = value,
-                style = MaterialTheme.typography.bodyMedium,
-                color = textColor
+                name,
+                color = palette.text,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
+            member.lastActive?.takeIf { it > 0 }?.let { seconds ->
+                Text(
+                    DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(Date(seconds * 1000)),
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    maxLines = 1
+                )
+            }
+        }
+        val banned = member.banStatus == "banned"
+        val role = member.role?.takeIf { it.isNotBlank() && it != "none" && it != "participant" }
+        if (banned || role != null) {
+            Text(
+                if (banned) t("status.banned") else role.orEmpty(),
+                color = if (banned) palette.danger else palette.textSecondary,
+                fontSize = 13.sp
+            )
+        }
+        if (onRemove != null) {
+            Box(Modifier.size(36.dp).clickable(onClick = onRemove), contentAlignment = Alignment.Center) {
+                Icon(ChatIcons.Delete, t("message.remove"), Modifier.size(20.dp), tint = palette.danger)
+            }
         }
     }
 }
 
-/**
- * Member item component
- */
+/** Name and description of a chat, for its moderators (web F15). */
 @Composable
-private fun MemberItem(
-    member: RoomMember,
-    cardColor: Color,
-    textColor: Color,
-    modifier: Modifier = Modifier,
-    onRemove: (() -> Unit)? = null
-) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = cardColor
-    ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(12.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Avatar
-            Surface(
-                modifier = Modifier.size(48.dp),
-                shape = CircleShape,
-                color = textColor.copy(alpha = 0.15f)
-            ) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val firstName = member.firstName
-                    val lastName = member.lastName
-                    val name = member.name
-                    val initials = when {
-                        !firstName.isNullOrBlank() -> firstName.first().uppercase()
-                        !lastName.isNullOrBlank() -> lastName.first().uppercase()
-                        !name.isNullOrBlank() -> name.first().uppercase()
-                        else -> member.id.firstOrNull()?.uppercase() ?: "?"
-                    }
-                    Text(
-                        text = initials,
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = textColor
-                    )
-                }
-            }
-
-            // Name and info
-            Column(
-                modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = member.name ?: "${member.firstName ?: ""} ${member.lastName ?: ""}".trim()
-                        .takeIf { it.isNotBlank() } ?: member.xmppUsername ?: "Unknown",
-                    style = MaterialTheme.typography.bodyLarge.copy(
-                        fontWeight = FontWeight.SemiBold
-                    ),
-                    color = textColor
+private fun EditChatDialog(room: Room, withDescription: Boolean, onDismiss: () -> Unit) {
+    val t = rememberChatTranslator()
+    val scope = rememberCoroutineScope()
+    var title by remember { mutableStateOf(room.title.ifBlank { room.name }) }
+    var description by remember { mutableStateOf(room.description.orEmpty()) }
+    var saving by remember { mutableStateOf(false) }
+    androidx.compose.ui.window.Dialog(onDismissRequest = { if (!saving) onDismiss() }) {
+        ChatDialogCard(radius = 20.dp) {
+            Text(t("action.editProfile"), color = chatPalette().text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            ChatTextField(
+                value = title,
+                onValueChange = { title = it.take(120) },
+                label = t("modal.chatProfile.chatName"),
+                enabled = !saving,
+                modifier = Modifier.padding(top = 16.dp)
+            )
+            if (withDescription) {
+                ChatTextField(
+                    value = description,
+                    onValueChange = { description = it.take(2000) },
+                    label = t("modal.chatProfile.description"),
+                    singleLine = false,
+                    minHeight = 88.dp,
+                    enabled = !saving,
+                    modifier = Modifier.padding(top = 12.dp)
                 )
-
-                if (member.lastActive != null) {
-                    val dateFormat = SimpleDateFormat("MMM dd, yyyy HH:mm", Locale.getDefault())
-                    val lastActiveValue = member.lastActive
-                    if (lastActiveValue != null) {
-                        Text(
-                            text = dateFormat.format(Date(lastActiveValue * 1000)),
-                            style = MaterialTheme.typography.bodySmall,
-                            color = textColor.copy(alpha = 0.7f)
-                        )
-                    }
-                }
             }
-
-            if (onRemove != null) {
-                IconButton(onClick = onRemove) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Remove",
-                        tint = textColor.copy(alpha = 0.7f)
-                    )
-                }
-            }
-
-            // Role badge
-            val memberRole = member.role
-            if (!memberRole.isNullOrBlank() && memberRole != "none") {
-                Surface(
-                    shape = RoundedCornerShape(16.dp),
-                    color = if (member.banStatus == "banned") {
-                        MaterialTheme.colorScheme.errorContainer
-                    } else {
-                        textColor.copy(alpha = 0.15f)
-                    }
-                ) {
-                    Text(
-                        text = memberRole,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = if (member.banStatus == "banned") {
-                            MaterialTheme.colorScheme.onErrorContainer
-                        } else {
-                            textColor
+            Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                ChatButton(
+                    t("action.cancel"),
+                    onClick = onDismiss,
+                    kind = ChatButtonKind.SECONDARY,
+                    enabled = !saving,
+                    modifier = Modifier.weight(1f)
+                )
+                ChatButton(
+                    t("action.save"),
+                    enabled = title.isNotBlank(),
+                    busy = saving,
+                    onClick = {
+                        saving = true
+                        scope.launch {
+                            val saved = try {
+                                RoomManagementAPIHelper.patchRoom(
+                                    chatName = room.jid.substringBefore('@'),
+                                    title = title.trim(),
+                                    description = description.trim().takeIf { withDescription }
+                                )
+                                true
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                android.util.Log.w("ChatInfoScreen", "Saving the chat failed", e)
+                                false
+                            }
+                            saving = false
+                            if (saved) {
+                                val now = RoomStore.getRoomByJid(room.jid) ?: room
+                                RoomStore.updateRoom(
+                                    now.copy(
+                                        title = title.trim(),
+                                        description = if (withDescription) description.trim() else now.description
+                                    )
+                                )
+                                ChatToasts.showKey("toast.chatInfoUpdated", isSuccess = true)
+                                onDismiss()
+                            } else {
+                                ChatToasts.showKey("toast.failedToUpdateChat", isError = true)
+                            }
                         }
-                    )
-                }
+                    },
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }

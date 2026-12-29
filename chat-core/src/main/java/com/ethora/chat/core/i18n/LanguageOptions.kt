@@ -4,14 +4,31 @@ package com.ethora.chat.core.i18n
 data class LanguageOption(val id: String, val name: String)
 
 /**
- * The languages the language picker offers by default. Port of web `LANGUAGE_OPTIONS`:
- * regional ids matching the deployment's reader regions.
+ * The languages the pickers offer by default: every language the chat ships captions for.
+ * Port of the React Native `UI_LANGUAGES`, same ids and order.
  */
 val LANGUAGE_OPTIONS: List<LanguageOption> = listOf(
     LanguageOption(id = "en-CA", name = "English"),
-    LanguageOption(id = "es-US", name = "Spanish"),
-    LanguageOption(id = "fr-CA", name = "Français")
+    LanguageOption(id = "zh-CN", name = "中文"),
+    LanguageOption(id = "es-US", name = "Español"),
+    LanguageOption(id = "ar-AE", name = "العربية"),
+    LanguageOption(id = "pt-BR", name = "Português"),
+    LanguageOption(id = "uk-UA", name = "Українська"),
+    LanguageOption(id = "ja-JP", name = "日本語"),
+    LanguageOption(id = "tr-TR", name = "Türkçe"),
+    LanguageOption(id = "vi-VN", name = "Tiếng Việt"),
+    LanguageOption(id = "ko-KR", name = "한국어"),
+    LanguageOption(id = "id-ID", name = "Bahasa Indonesia"),
+    LanguageOption(id = "fr-CA", name = "Français"),
+    LanguageOption(id = "it-IT", name = "Italiano")
 )
+
+// Hebrew, Persian and Urdu have no built-in captions, but a host can supply them through i18n.strings.
+private val RTL_LANGUAGES = setOf("ar", "he", "fa", "ur")
+
+/** Whether [locale] is written right to left. */
+fun isRtlLocale(locale: String?): Boolean =
+    locale.orEmpty().split('-', '_').first().lowercase() in RTL_LANGUAGES
 
 /** Names used when a language is not in [LANGUAGE_OPTIONS]: each language in its own words. */
 private val AUTONYMS: Map<String, String> = mapOf(
@@ -32,7 +49,9 @@ private val AUTONYMS: Map<String, String> = mapOf(
     "ja" to "日本語",
     "ko" to "한국어",
     "nl" to "Nederlands",
-    "sv" to "Svenska"
+    "sv" to "Svenska",
+    "vi" to "Tiếng Việt",
+    "id" to "Bahasa Indonesia"
 )
 
 /** The name to show for a language tag: the picker's name when it has one, else the autonym. */

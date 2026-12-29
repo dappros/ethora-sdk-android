@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Reconnect as soon as the network is back -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <!-- Calls: ongoing-call service, audio routing, incoming-call notification -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
@@ -9,6 +12,7 @@
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <application>
         <service
@@ -19,5 +23,16 @@
         <receiver
             android:name="com.ethora.chat.ui.call.IncomingCallActionReceiver"
             android:exported="false" />
+
+        <!-- Full-size camera shots from the composer -->
+        <provider
+            android:name="com.ethora.chat.ui.components.EthoraFileProvider"
+            android:authorities="${applicationId}.ethora.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/ethora_file_paths" />
+        </provider>
     </application>
 </manifest>

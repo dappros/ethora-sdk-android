@@ -31,7 +31,10 @@ class RefreshFatalError(val code: String, message: String? = null) :
     Exception(message ?: "Refresh failed: $code")
 
 /** Wire-level refresh failure carrying the parsed error code, if any. */
-class RefreshHttpException(val code: String?, message: String) : Exception(message)
+class RefreshHttpException(val code: String?, message: String, val status: Int? = null) : Exception(message)
+
+/** There is nothing to renew the session with, or the host's refresh function gave nothing. */
+class RefreshRefusedException(message: String) : IllegalStateException(message)
 
 /** Tokens produced by a successful rotation (or by a host refresh function). */
 data class RefreshedSession(
@@ -135,6 +138,16 @@ object AuthRefresh {
         return lock.withLock { performRefresh(presentedBeforeLock) }
     }
 
+    /**
+     * Rotate the tokens of a session that is not in the store yet (session restore on start).
+     * The new pair is written to storage before this returns, so a rotation is never lost.
+     */
+    suspend fun refreshDetached(refreshToken: String): RefreshedSession = lock.withLock {
+        val session = rotateWithEndpoint(refreshToken)
+        UserStore.getPersistenceManager()?.saveTokens(session.token, session.refreshToken)
+        session
+    }
+
     /** Variant that never throws. Returns null when the refresh did not succeed. */
     suspend fun refreshAuthTokensQuietly(): RefreshedSession? =
         try {
@@ -162,7 +175,7 @@ object AuthRefresh {
         if (hostRefresh != null) {
             // A host-owned refresh replaces the built-in endpoint. The SDK never
             // rotates the host's token itself.
-            val result = hostRefresh() ?: throw IllegalStateException("Custom refresh function returned no session")
+            val result = hostRefresh() ?: throw RefreshRefusedException("Custom refresh function returned no session")
             if (result.accessToken.isBlank()) {
                 throw IllegalStateException("Custom refresh function did not return an access token")
             }
@@ -182,7 +195,7 @@ object AuthRefresh {
         }
 
         for (attempt in 1..IN_PROGRESS_MAX_ATTEMPTS) {
-            val presented = currentRefreshToken() ?: throw IllegalStateException("Refresh token is missing")
+            val presented = currentRefreshToken() ?: throw RefreshRefusedException("Refresh token is missing")
             try {
                 return persist(rotateWithEndpoint(presented))
             } catch (e: RefreshHttpException) {
@@ -253,6 +266,6 @@ object AuthRefresh {
             return RefreshedSession(body.token, newRefresh, body.fileToken, body.xmppPassword)
         }
         val code = parseRefreshErrorCode(response.errorBody()?.string(), response.headers()["x-error-code"])
-        throw RefreshHttpException(code, "Token refresh failed: ${response.code()} ${response.message()}")
+        throw RefreshHttpException(code, "Token refresh failed: ${response.code()} ${response.message()}", response.code())
     }
 }

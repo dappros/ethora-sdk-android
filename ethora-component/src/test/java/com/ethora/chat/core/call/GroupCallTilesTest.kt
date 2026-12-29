@@ -1,7 +1,6 @@
 package com.ethora.chat.core.call
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class GroupCallTilesTest {
@@ -15,55 +14,35 @@ class GroupCallTilesTest {
 
     @Test
     fun `we are first, the others keep their join order`() {
-        val selection = GroupCallTiles.select(listOf(tile("a"), tile("me", local = true), tile("b")))
-        assertEquals(listOf("me", "a", "b"), selection.tiles.map { it.id })
-        assertEquals(0, selection.hidden)
+        val people = GroupCallTiles.ordered(listOf(tile("a"), tile("me", local = true), tile("b")))
+        assertEquals(listOf("me", "a", "b"), people.map { it.id })
     }
 
     @Test
-    fun `nine participants all fit`() {
-        val all = listOf(tile("me", local = true)) + (1..8).map { tile("p$it") }
-        val selection = GroupCallTiles.select(all)
-        assertEquals(9, selection.tiles.size)
-        assertEquals(0, selection.hidden)
+    fun `at most nine videos, speakers first, then us, then the others`() {
+        val others = (1..12).map { tile("p$it", video = true, speaking = it == 12) }
+        val ids = GroupCallTiles.pickVideoTiles(listOf(tile("me", local = true, video = true)) + others)
+        assertEquals(setOf("p12", "me") + (1..7).map { "p$it" }, ids)
+        assertEquals(setOf("p12", "me"), GroupCallTiles.pickVideoTiles(listOf(tile("me", local = true, video = true)) + others, max = 2))
     }
 
     @Test
-    fun `beyond nine, speakers then video stay and the rest collapse`() {
-        val others = (1..12).map { i ->
-            tile("p$i", speaking = i == 11, video = i == 10 || i == 12)
-        }
-        val selection = GroupCallTiles.select(listOf(tile("me", local = true)) + others)
-
-        assertEquals(9, selection.tiles.size)
-        assertEquals(4, selection.hidden)
-        assertEquals("us first", "me", selection.tiles.first().id)
-        val ids = selection.tiles.map { it.id }
-        assertTrue("the speaker is kept", "p11" in ids)
-        assertTrue("people with video are kept next", "p10" in ids && "p12" in ids)
-        assertEquals("display order is the join order, not the rank", ids.drop(1), ids.drop(1).sortedBy { it.removePrefix("p").toInt() })
+    fun `somebody without a camera never takes a video place`() {
+        assertEquals(setOf("b"), GroupCallTiles.pickVideoTiles(listOf(tile("a", speaking = true), tile("b", video = true))))
     }
 
     @Test
-    fun `we always get a tile even when everybody else speaks`() {
-        val others = (1..20).map { tile("p$it", speaking = true) }
-        val selection = GroupCallTiles.select(listOf(tile("me", local = true)) + others, max = 4)
-        assertEquals(4, selection.tiles.size)
-        assertEquals("me", selection.tiles.first().id)
-        assertEquals(17, selection.hidden)
+    fun `grid columns follow the people and the orientation`() {
+        assertEquals(listOf(1, 1, 2, 2, 3, 3), listOf(0, 1, 2, 4, 5, 20).map { GroupCallTiles.columns(it) })
+        assertEquals(listOf(1, 2, 3, 4, 4, 4), listOf(1, 2, 3, 4, 5, 20).map { GroupCallTiles.columns(it, landscape = true) })
+        assertEquals(0.75f, GroupCallTiles.heightRatio(1, isVideo = true), 0f)
+        assertEquals(1.15f, GroupCallTiles.heightRatio(2, isVideo = true), 0f)
+        assertEquals(0.85f, GroupCallTiles.heightRatio(3, isVideo = false), 0f)
     }
 
     @Test
-    fun `grid columns follow the tile count`() {
-        assertEquals(1, GroupCallTiles.columns(1))
-        assertEquals(1, GroupCallTiles.columns(2))
-        assertEquals(2, GroupCallTiles.columns(2, landscape = true))
-        assertEquals(2, GroupCallTiles.columns(4))
-        assertEquals(2, GroupCallTiles.columns(6))
-        assertEquals(3, GroupCallTiles.columns(7))
-        assertEquals(3, GroupCallTiles.columns(9))
-        assertEquals(3, GroupCallTiles.rows(9, 3))
-        assertEquals(3, GroupCallTiles.rows(5, 2))
-        assertEquals(0, GroupCallTiles.rows(0, 2))
+    fun `the speaking line names us in the reader's language`() {
+        val people = listOf(tile("me", local = true, speaking = true), tile("Ann", speaking = true), tile("Bob"))
+        assertEquals(listOf("You", "Ann"), GroupCallTiles.speakingNames(people, "You"))
     }
 }

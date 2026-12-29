@@ -6,6 +6,7 @@ import com.ethora.chat.core.xmpp.TimestampUtils
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -106,7 +107,7 @@ object MessageStore {
     private fun withDelimiter(roomJid: String, sorted: List<Message>): List<Message> {
         // Every write path funnels through here, so stored reactions (including
         // ones that arrived before their target message) land on every copy.
-        val stamped = applyStoredReactions(roomJid, sorted)
+        val stamped = UserDirectory.withKnownSenders(roomJid, applyStoredReactions(roomJid, sorted))
         val room = RoomStore.getRoomByJid(roomJid) ?: return stamped
         val lastViewed = room.lastViewedTimestamp ?: 0L
         return normalizeDelimiterPosition(
@@ -172,6 +173,8 @@ object MessageStore {
                 val persistedMessages = cache.getLatestMessages(roomJid, PERSIST_LIMIT_PER_ROOM)
                 android.util.Log.d("MessageStore", "📂 Loaded ${persistedMessages.size} messages from persistence for $roomJid")
                 // Sort by timestamp (oldest first) to match store expectations and ensure takeLast() works correctly
+                // Whatever came since these were stored is not loaded yet.
+                IncrementalHistoryLoader.captureAnchor(roomJid, persistedMessages)
                 persistedMessages.sortedForUi()
             } else {
                 android.util.Log.w("MessageStore", "⚠️ MessageCache not initialized, cannot load from persistence")
@@ -238,6 +241,22 @@ object MessageStore {
         _messages.value = currentMessages
         if (normalized.isNotEmpty()) {
             updateRoomLastMessage(roomJid, normalized)
+        }
+    }
+
+    /** [messages] become all there is of the room, on disk too: rows below a skipped gap must not come back. */
+    internal fun replaceHistory(roomJid: String, messages: List<Message>) {
+        setMessagesForRoom(roomJid, messages)
+        val cache = messageCache ?: return
+        persistenceScope.launch {
+            persistenceMutex.withLock {
+                try {
+                    cache.clearMessagesForRoom(roomJid)
+                    cache.saveMessages(messages.filterNot { it.id == "delimiter-new" }.takeLast(PERSIST_LIMIT_PER_ROOM))
+                } catch (e: Exception) {
+                    android.util.Log.e("MessageStore", "❌ Error replacing persisted messages", e)
+                }
+            }
         }
     }
 
@@ -316,6 +335,7 @@ object MessageStore {
                         originalName = message.originalName ?: existingMessage.originalName,
                         size = message.size ?: existingMessage.size,
                         waveForm = message.waveForm ?: existingMessage.waveForm,
+                        duration = message.duration ?: existingMessage.duration,
                         caption = message.caption?.takeIf { it.isNotBlank() } ?: existingMessage.caption,
                         attachments = message.attachments?.takeIf { it.isNotEmpty() } ?: existingMessage.attachments
                     )
@@ -532,6 +552,7 @@ object MessageStore {
                     originalName = receivedMessage.originalName ?: pendingMessage.originalName,
                     size = receivedMessage.size ?: pendingMessage.size,
                     waveForm = receivedMessage.waveForm ?: pendingMessage.waveForm,
+                    duration = receivedMessage.duration ?: pendingMessage.duration,
                     caption = receivedMessage.caption?.takeIf { it.isNotBlank() } ?: pendingMessage.caption,
                     attachments = receivedMessage.attachments?.takeIf { it.isNotEmpty() } ?: pendingMessage.attachments
                 )
@@ -627,6 +648,7 @@ object MessageStore {
                             originalName = incoming.originalName ?: matched.originalName,
                             size = incoming.size ?: matched.size,
                             waveForm = incoming.waveForm ?: matched.waveForm,
+                            duration = incoming.duration ?: matched.duration,
                             caption = incoming.caption?.takeIf { it.isNotBlank() } ?: matched.caption,
                             attachments = incoming.attachments?.takeIf { it.isNotEmpty() } ?: matched.attachments
                         )
@@ -663,6 +685,7 @@ object MessageStore {
                         originalName = incoming.originalName ?: pending.originalName,
                         size = incoming.size ?: pending.size,
                         waveForm = incoming.waveForm ?: pending.waveForm,
+                        duration = incoming.duration ?: pending.duration,
                         caption = incoming.caption?.takeIf { it.isNotBlank() } ?: pending.caption,
                         attachments = incoming.attachments?.takeIf { it.isNotEmpty() } ?: pending.attachments
                     )
@@ -892,7 +915,24 @@ object MessageStore {
     /**
      * Clear messages for room
      */
+    /** Rewrites the senders [change] returns a new message for; null leaves the message as it is. */
+    internal fun applySenderProfiles(change: (Message) -> Message?) {
+        _messages.update { byRoom ->
+            var changed = false
+            val next = byRoom.mapValues { (_, list) ->
+                var touched = false
+                val updated = list.map { message ->
+                    change(message)?.takeIf { it != message }?.also { touched = true } ?: message
+                }
+                if (touched) changed = true
+                if (touched) updated else list
+            }
+            if (changed) next else byRoom
+        }
+    }
+
     fun clearMessagesForRoom(roomJid: String) {
+        IncrementalHistoryLoader.forget(roomJid)
         reactionStamps.remove(roomJid)
         val currentMessages = _messages.value.toMutableMap()
         currentMessages.remove(roomJid)
@@ -909,6 +949,7 @@ object MessageStore {
      * Clear all messages
      */
     fun clear() {
+        IncrementalHistoryLoader.forget()
         reactionStamps.clear()
         _messages.value = emptyMap()
         // Reset the pending-timeout dedup set so a fresh login can re-arm

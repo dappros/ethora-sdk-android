@@ -8,6 +8,7 @@ import com.ethora.chat.core.call.p2p.P2PRuntime
 import com.ethora.chat.core.models.RoomMember
 import com.ethora.chat.core.networking.CallsAPIHelper
 import com.ethora.chat.core.store.ChatStore
+import com.ethora.chat.core.store.ChatToasts
 import com.ethora.chat.core.store.MessageStore
 import com.ethora.chat.core.store.RoomStore
 import com.ethora.chat.core.store.UserStore
@@ -28,6 +29,13 @@ class CallTransport(val host: String, val send: (String) -> Boolean)
 
 object CallSignaling {
     private const val KIND_HINT_TTL_MS = 60_000L
+
+    /**
+     * Told about every call that is over for this device (callId, bare room), also one that never
+     * rang in the app: its incoming-call notification must go.
+     */
+    @Volatile
+    var onCallOver: ((callId: String?, room: String?) -> Unit)? = null
 
     /** Legacy servers broadcast the signal as plain body text. Never shown as chat. */
     private val CALL_BODY_KEYWORDS = setOf(
@@ -101,7 +109,8 @@ object CallSignaling {
             selfXmppUsername = selfXmppUsername(),
             now = timestamp,
             outcome = CallLogs.outcomeOf(signal),
-            missedAttrPresent = signal.hasMissedAttr
+            missedAttrPresent = signal.hasMissedAttr,
+            kind = signal.kind?.let { CallKind.fromWire(it) }
         )
     }
 
@@ -382,6 +391,22 @@ object CallSignaling {
                 .ifEmpty { CallStanzas.sanitizeCallName(memberDisplayName(peerMember)) }
         }
 
+        if (parsed.isP2p) {
+            // Same one-call-at-a-time rules as the live stanza: a busy device declines.
+            return ringP2p(
+                callId = callId.orEmpty(),
+                roomJid = roomJid,
+                stanzaRoom = stanzaRoom,
+                roomName = roomName,
+                kind = parsed.kind,
+                peer = peer,
+                iceServers = emptyList(),
+                transport = null,
+                now = now,
+                answerUntil = answerUntil ?: (now + CallTiming.CALL_RING_TIMEOUT_MS - CallTiming.CALL_ANSWER_BUFFER_MS)
+            )
+        }
+
         val rang = CallStore.setIncomingCallToken(
             roomJid = roomJid,
             roomName = roomName,
@@ -398,7 +423,6 @@ object CallSignaling {
         )
         if (!rang) return false
         CallService.armIncomingRingTimer()
-        if (parsed.isP2p) CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.RINGING, callId)
         return true
     }
 
@@ -417,7 +441,7 @@ object CallSignaling {
         transport: CallTransport?,
         now: Long,
         answerUntil: Long
-    ) {
+    ): Boolean {
         val snap = CallStore.snapshot()
         when (
             decideIncomingWhileBusy(
@@ -425,10 +449,10 @@ object CallSignaling {
                 CallStanzas.MODE_P2P, callId, stanzaRoom
             )
         ) {
-            IncomingWhileBusy.DUPLICATE, IncomingWhileBusy.GLARE_KEEP -> return
+            IncomingWhileBusy.DUPLICATE, IncomingWhileBusy.GLARE_KEEP -> return false
             IncomingWhileBusy.BUSY -> {
                 declineP2p(callId, peer, stanzaRoom, transport)
-                return
+                return false
             }
             IncomingWhileBusy.GLARE_YIELD -> {
                 // We both dialled at once and the other call has the smaller id: drop ours
@@ -442,7 +466,7 @@ object CallSignaling {
         if (peer == null) {
             // Without the peer's address there is nobody to signal: tell the server we cannot take it.
             CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.DECLINE, callId)
-            return
+            return false
         }
         val rang = CallStore.setIncomingCallToken(
             roomJid = roomJid,
@@ -457,9 +481,10 @@ object CallSignaling {
             iceServers = iceServers,
             answerUntil = answerUntil
         )
-        if (!rang) return
+        if (!rang) return false
         CallService.armIncomingRingTimer()
         CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.RINGING, callId)
+        return true
     }
 
     private fun declineP2p(callId: String, peer: String?, stanzaRoom: String, transport: CallTransport?) {
@@ -503,6 +528,13 @@ object CallSignaling {
         val fromRoom = outerFrom.orEmpty().substringBefore("/").substringBefore("@").trim()
         val stanzaRoom = signal.room ?: fromRoom
 
+        val declinedByOneOfGroup = signal.state == "declined" && signal.group && !signal.missed
+        if (!declinedByOneOfGroup &&
+            (signal.missed || signal.state in CallStanzas.TERMINAL_STATES || (signal.state.isEmpty() && signal.hasLogData))
+        ) {
+            onCallOver?.invoke(signal.callId, stanzaRoom)
+        }
+
         val snap = CallStore.snapshot()
         if (snap.phase != CallPhase.IDLE) {
             val roomMatches = stanzaRoom.isNotEmpty() && (
@@ -529,7 +561,7 @@ object CallSignaling {
                 HandledCalls.mark(snap.callId, snap.roomBareName, now)
                 if (signal.missed && snap.direction == CallDirection.OUTGOING) {
                     // The server published the missed outcome: keep the card up with "No answer".
-                    CallStore.setCallError(CallService.NO_ANSWER_MESSAGE)
+                    CallStore.setCallError(ChatToasts.tr("call.noAnswer"), noAnswer = true)
                 } else {
                     CallStore.reset()
                 }
@@ -546,7 +578,8 @@ object CallSignaling {
                 selfXmppUsername = selfXmppUsername(),
                 now = now,
                 outcome = CallLogs.outcomeOf(signal),
-                missedAttrPresent = signal.hasMissedAttr
+                missedAttrPresent = signal.hasMissedAttr,
+                kind = signal.kind?.let { CallKind.fromWire(it) }
             )
             // Duplicate logs of one call: the one with an explicit server outcome wins.
             val known = MessageStore.getMessagesForRoom(roomJid).any { it.id == log.id }

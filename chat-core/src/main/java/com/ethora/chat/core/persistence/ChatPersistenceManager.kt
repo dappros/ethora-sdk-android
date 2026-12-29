@@ -31,6 +31,7 @@ class ChatPersistenceManager(private val context: Context) {
         private val USER_KEY = stringPreferencesKey("user")
         private val TOKEN_KEY = stringPreferencesKey("token")
         private val REFRESH_TOKEN_KEY = stringPreferencesKey("refresh_token")
+        private val SCOPE_KEY = stringPreferencesKey("scope")
         
         // SharedPreferences for scroll positions (simple key-value)
         private const val SCROLL_POSITIONS_PREFS = "chat_scroll_positions"
@@ -69,7 +70,7 @@ class ChatPersistenceManager(private val context: Context) {
             val rooms = gson.fromJson<List<Room>>(json, type) ?: emptyList()
             val now = System.currentTimeMillis()
             val sanitized = rooms.map { room ->
-                if ((room.lastViewedTimestamp ?: 0L) <= 0L) {
+                if (com.ethora.chat.core.store.UnreadRules.needsSeed(room.lastViewedTimestamp, room.apiUnreadCount)) {
                     room.copy(lastViewedTimestamp = now)
                 } else room
             }
@@ -113,6 +114,21 @@ class ChatPersistenceManager(private val context: Context) {
         }
     }
     
+    /** The app (`appId` and `baseUrl`) the stored data belongs to. */
+    suspend fun loadScope(): String? =
+        runCatching { appContext.chatPersistenceDataStore.data.first()[SCOPE_KEY] }.getOrNull()
+
+    suspend fun saveScope(scope: String) {
+        runCatching { appContext.chatPersistenceDataStore.edit { it[SCOPE_KEY] = scope } }
+            .onFailure { android.util.Log.e("ChatPersistenceManager", "❌ Error saving scope", it) }
+    }
+
+    /** Null when the key store refuses: the session then lasts until the app closes, never in clear text. */
+    private fun sealOrNull(value: String): String? =
+        runCatching { SecretBox.device.seal(value) }
+            .onFailure { android.util.Log.e("ChatPersistenceManager", "❌ Encryption failed", it) }
+            .getOrNull()
+
     /**
      * Save user
      */
@@ -120,8 +136,8 @@ class ChatPersistenceManager(private val context: Context) {
         try {
             appContext.chatPersistenceDataStore.edit { preferences ->
                 if (user != null) {
-                    val json = gson.toJson(user)
-                    preferences[USER_KEY] = json
+                    val sealed = sealOrNull(gson.toJson(user))
+                    if (sealed != null) preferences[USER_KEY] = sealed else preferences.remove(USER_KEY)
                 } else {
                     preferences.remove(USER_KEY)
                 }
@@ -137,8 +153,11 @@ class ChatPersistenceManager(private val context: Context) {
      */
     suspend fun loadUser(): User? {
         return try {
-            val json = appContext.chatPersistenceDataStore.data.first()[USER_KEY] ?: return null
+            val stored = appContext.chatPersistenceDataStore.data.first()[USER_KEY] ?: return null
+            val json = SecretBox.device.open(stored) ?: return null
             val user = gson.fromJson<User>(json, User::class.java)
+            // Written by an older SDK in clear text: encrypt it now.
+            if (user != null && !SecretBox.isSealed(stored)) saveUser(user)
             android.util.Log.d("ChatPersistenceManager", "📂 Loaded user from persistence")
             user
         } catch (e: Exception) {
@@ -153,13 +172,15 @@ class ChatPersistenceManager(private val context: Context) {
     suspend fun saveTokens(token: String?, refreshToken: String?) {
         try {
             appContext.chatPersistenceDataStore.edit { preferences ->
-                if (token != null) {
-                    preferences[TOKEN_KEY] = token
+                val sealedToken = token?.let { sealOrNull(it) }
+                val sealedRefresh = refreshToken?.let { sealOrNull(it) }
+                if (sealedToken != null) {
+                    preferences[TOKEN_KEY] = sealedToken
                 } else {
                     preferences.remove(TOKEN_KEY)
                 }
-                if (refreshToken != null) {
-                    preferences[REFRESH_TOKEN_KEY] = refreshToken
+                if (sealedRefresh != null) {
+                    preferences[REFRESH_TOKEN_KEY] = sealedRefresh
                 } else {
                     preferences.remove(REFRESH_TOKEN_KEY)
                 }
@@ -176,8 +197,13 @@ class ChatPersistenceManager(private val context: Context) {
     suspend fun loadTokens(): Pair<String?, String?> {
         return try {
             val prefs = appContext.chatPersistenceDataStore.data.first()
-            val token = prefs[TOKEN_KEY]
-            val refreshToken = prefs[REFRESH_TOKEN_KEY]
+            val storedToken = prefs[TOKEN_KEY]
+            val storedRefresh = prefs[REFRESH_TOKEN_KEY]
+            val token = SecretBox.device.open(storedToken)
+            val refreshToken = SecretBox.device.open(storedRefresh)
+            if (listOfNotNull(storedToken, storedRefresh).any { !SecretBox.isSealed(it) }) {
+                saveTokens(token, refreshToken)
+            }
             android.util.Log.d("ChatPersistenceManager", "📂 Loaded tokens from persistence")
             Pair(token, refreshToken)
         } catch (e: Exception) {

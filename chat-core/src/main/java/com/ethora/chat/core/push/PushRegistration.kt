@@ -52,6 +52,25 @@ internal object RetrofitPushTransport : PushTransport {
     }
 }
 
+/** The last failed registration of this launch; cleared by the next success. */
+data class PushError(val message: String, val status: Int?, val at: Long)
+
+/** See [PushRegistration.diagnostics]. */
+data class PushDiagnostics(
+    val signedIn: Boolean,
+    val disabled: Boolean,
+    /** Last 6 characters of the install id. */
+    val deviceTail: String?,
+    val tokenType: String?,
+    /** Last 12 characters of the token. */
+    val tokenTail: String?,
+    /** On the server under the signed-in account, as far as this launch knows. */
+    val registered: Boolean,
+    val registeredAt: Long?,
+    val encrypted: Boolean,
+    val lastError: PushError?
+)
+
 /**
  * Device push registration with the Ethora backend (or a push gateway).
  * Mirrors RN `pushRegistration` and web `push.api.ts`.
@@ -92,7 +111,12 @@ object PushRegistration {
         config: PushNotificationsConfig? = ChatStore.getConfig()?.pushNotifications,
         appId: String = ChatStore.getEffectiveAppId(),
         baseUrl: String = ChatStore.getEffectiveBaseUrl(),
-        language: String? = resolvePushLanguage(ChatStore.getConfig(), com.ethora.chat.core.store.ReaderLanguageStore.chatLanguage.value)
+        language: String? = resolvePushLanguage(
+            ChatStore.getConfig(),
+            com.ethora.chat.core.store.ReaderLanguageStore.chatLanguage.value,
+            com.ethora.chat.core.store.ReaderLanguageStore.uiLanguage.value
+        ),
+        pushKey: String? = PushNotificationManager.pushKey.value
     ): Boolean {
         if (registrationToken.isBlank()) return false
         if (tokenType == TOKEN_TYPE_EXPO) {
@@ -118,13 +142,16 @@ object PushRegistration {
             deviceType = DEVICE_TYPE_ANDROID,
             tokenType = tokenType,
             language = language,
-            deviceId = if (baseUrl in deviceIdRefused) null else PushInstall.deviceId()
+            deviceId = if (baseUrl in deviceIdRefused) null else PushInstall.deviceId(),
+            pushKey = pushKey,
+            pushKeyAlg = pushKey?.let { SealedPush.ALG }
         )
         // Web and RN send the raw session token (no Bearer prefix). A server that predates a
         // field answers 422 naming it: drop that field and try again (at most once per field).
         repeat(4) {
             val result = transport.subscribe(baseUrl, pathAppId, payload, userToken)
             if (result.ok) {
+                noteRegistered(registrationToken, encrypted = payload.pushKey != null)
                 releaseStaleTokens(
                     PushInstall.Registration(registrationToken, tokenType, pathAppId, user.xmppUsername.orEmpty(), baseUrl),
                     userToken
@@ -133,6 +160,12 @@ object PushRegistration {
             }
             val next = retryPayload(payload, result) ?: run {
                 Log.e(TAG, "Push subscribe failed: ${result.code} ${result.body}")
+                val what = if (refusesPushKey(payload, result)) {
+                    "Push subscribe failed: the backend does not support encrypted pushes"
+                } else {
+                    "Push subscribe failed"
+                }
+                lastError = PushError(what, result.code, System.currentTimeMillis())
                 return false
             }
             if (payload.deviceId != null && next.deviceId == null) deviceIdRefused.add(baseUrl)
@@ -141,15 +174,58 @@ object PushRegistration {
         return false
     }
 
+    // ---- What this launch registered (diagnostics) ----
+
+    private data class Registered(val token: String, val account: String, val at: Long, val encrypted: Boolean)
+
+    @Volatile private var registered: Registered? = null
+    @Volatile private var lastError: PushError? = null
+
+    private fun account(): String = UserStore.currentUser.value?.let { it.xmppUsername ?: it.id }.orEmpty()
+
+    private fun noteRegistered(token: String, encrypted: Boolean) {
+        registered = Registered(token, account(), System.currentTimeMillis(), encrypted)
+        lastError = null
+    }
+
+    internal fun forgetSession() {
+        registered = null
+        lastError = null
+    }
+
+    /** What the SDK holds and registered, for a debug screen or a bug report. Tails only, never a whole token. */
+    fun diagnostics(): PushDiagnostics {
+        val token = PushNotificationManager.fcmToken.value
+        val current = registered?.takeIf { it.token == token && it.account == account() }
+        return PushDiagnostics(
+            signedIn = !UserStore.currentUser.value?.token.isNullOrBlank(),
+            disabled = !isPushOn(),
+            deviceTail = PushInstall.deviceId()?.takeLast(6),
+            tokenType = token?.let { PushNotificationManager.fcmTokenType },
+            tokenTail = token?.takeLast(12),
+            registered = current != null,
+            registeredAt = current?.at,
+            encrypted = current?.encrypted == true,
+            lastError = lastError
+        )
+    }
+
+    /** Pushes are on in the host config and in the user's settings. */
+    internal fun isPushOn(): Boolean =
+        ChatStore.getConfig()?.pushNotifications?.enabled == true && PushPreferenceStore.enabled.value
+
     /** Servers (API base URLs) that refused `deviceId` this launch. */
     private val deviceIdRefused = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
     /**
      * The next payload after a 422, or null when nothing more can be dropped: `deviceId` when
      * the error names it, then `language` on "not allowed", then an explicit `tokenType`.
+     *
+     * Never the push key (RN `push.api.ts`): the host asked for encryption, and a backend that
+     * predates it would send every message in the clear. That is an error, not a fallback.
      */
     internal fun retryPayload(payload: PushSubscriptionPayload, result: PushHttpResult): PushSubscriptionPayload? {
-        if (result.code != 422) return null
+        if (result.code != 422 || refusesPushKey(payload, result)) return null
         val body = result.body.orEmpty()
         val notAllowed = body.contains("not allowed", ignoreCase = true)
         return when {
@@ -160,6 +236,9 @@ object PushRegistration {
             else -> null
         }
     }
+
+    private fun refusesPushKey(payload: PushSubscriptionPayload, result: PushHttpResult): Boolean =
+        payload.pushKey != null && result.code == 422 && result.body.orEmpty().contains("pushKey", ignoreCase = true)
 
     /** Releases earlier tokens of this install's account and server, then remembers the new one. */
     private suspend fun releaseStaleTokens(current: PushInstall.Registration, userToken: String) {
@@ -181,10 +260,14 @@ object PushRegistration {
 
     /**
      * Web `resolvePushLanguage`: `translates.readerLocale`, else `i18n.locale`, else the chat
-     * language the reader picked; null when none.
+     * language the reader picked, else the app language of the account; null when none.
      */
-    fun resolvePushLanguage(config: com.ethora.chat.core.config.ChatConfig?, chatLanguage: String?): String? =
-        listOf(config?.translates?.readerLocale, config?.i18n?.locale, chatLanguage)
+    fun resolvePushLanguage(
+        config: com.ethora.chat.core.config.ChatConfig?,
+        chatLanguage: String?,
+        uiLanguage: String? = null
+    ): String? =
+        listOf(config?.translates?.readerLocale, config?.i18n?.locale, chatLanguage, uiLanguage)
             .firstNotNullOfOrNull { it?.trim()?.takeIf { v -> v.isNotEmpty() } }
 
     private suspend fun registerViaGateway(
@@ -215,7 +298,12 @@ object PushRegistration {
                 jid = "$xmppUser@$xmppHost"
             )
         )
-        if (!result.ok) Log.e(TAG, "Push gateway subscribe failed: ${result.code} ${result.body}")
+        if (result.ok) {
+            noteRegistered(registrationToken, encrypted = false)
+        } else {
+            Log.e(TAG, "Push gateway subscribe failed: ${result.code} ${result.body}")
+            lastError = PushError("Push gateway subscribe failed", result.code, System.currentTimeMillis())
+        }
         return result.ok
     }
 

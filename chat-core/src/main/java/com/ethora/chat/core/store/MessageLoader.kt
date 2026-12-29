@@ -23,7 +23,13 @@ import kotlinx.coroutines.launch
  */
 object MessageLoader {
     @Volatile private var hasSyncedHistory = false
-    @Volatile private var syncInProgress = false
+    private val _syncing = kotlinx.coroutines.flow.MutableStateFlow(false)
+
+    /** True while the history of the rooms is being loaded; the room list header shows it. */
+    val syncing: kotlinx.coroutines.flow.StateFlow<Boolean> = _syncing
+    private var syncInProgress: Boolean
+        get() = _syncing.value
+        set(value) { _syncing.value = value }
     private const val TAG = "MessageLoader"
     
     private var localStorage: LocalStorage? = null
@@ -49,10 +55,8 @@ object MessageLoader {
     }
     
     /**
-     * Load initial messages for all rooms
-     * Matches web: loads 30 messages per room initially
-     * This should be called once after XMPP client is initialized and rooms are loaded
-     * Similar to updateMessagesTillLast in web version
+     * First history load of a session, as `ChatConfig.historyPreload` says. Later calls do nothing
+     * until [reset]. [batchSize] and [messagesPerRoom] are kept for source compatibility and unused.
      */
     suspend fun loadInitialMessagesForAllRooms(
         xmppClient: XMPPClient?,
@@ -71,92 +75,17 @@ object MessageLoader {
         
         val rooms = RoomStore.rooms.value
         if (rooms.isEmpty()) {
-            hasSyncedHistory = true
+            // Nothing to load yet; the rooms may still be on their way.
             return
         }
-        
+        if (syncInProgress) return
+
         syncInProgress = true
-        
+
         try {
-            RoomsPresenceInitializer.initRoomsPresence(xmppClient, rooms)
-            
-            // Always revalidate room history from server on initial sync.
-            // Relying only on local cache can produce divergent room history across devices.
-            val cachedMessagesBeforeSync = rooms.associate { room ->
-                room.jid to (MessageStore.messages.value[room.jid] ?: emptyList())
-            }
-
-            val prioritizedRooms = if (activeRoomJid != null) {
-                val activeRoom = rooms.find { it.jid == activeRoomJid }
-                if (activeRoom != null) {
-                    xmppClient.promoteRoomHistory(activeRoom.jid)
-                    listOf(activeRoom) + rooms.filter { it.jid != activeRoomJid }
-                } else {
-                    rooms
-                }
-            } else {
-                rooms
-            }
-
-            Log.d(TAG, "🚀 Starting batched history load for ${prioritizedRooms.size} rooms")
-
-            // Process rooms in batches of 5 (match web/requested pattern)
-            // For each room: send presence -> delay 100ms -> request history
-            var processedIndex = 0
-            while (processedIndex < prioritizedRooms.size) {
-                val currentBatch = prioritizedRooms.slice(
-                    processedIndex until minOf(processedIndex + batchSize, prioritizedRooms.size)
-                )
-                
-                Log.d(TAG, "📦 Processing batch ${processedIndex / batchSize + 1} (${currentBatch.size} rooms)")
-                
-                coroutineScope {
-                    currentBatch.map { room ->
-                        async {
-                            try {
-                                // 1. Send Presence
-                                if (xmppClient.isFullyConnected()) {
-                                    Log.d(TAG, "  📍 Sending presence to ${room.jid}")
-                                    xmppClient.sendPresenceInRoom(room.jid)
-                                }
-                                
-                                // 3. Request History
-                                if (room.jid == activeRoomJid) {
-                                    xmppClient.promoteRoomHistory(room.jid)
-                                }
-                                RoomStore.setHistoryPreloadState(room.jid, HistoryPreloadState.LOADING)
-                                Log.d(TAG, "  📜 Requesting history for ${room.jid}")
-                                val history = xmppClient.getHistory(room.jid, max = messagesPerRoom, beforeMessageId = null)
-                                if (history.isNotEmpty()) {
-                                    Log.d(TAG, "  ✅ Received ${history.size} messages for ${room.jid}")
-                                    // Replace local room slice with authoritative latest server history
-                                    // to avoid cross-device divergence caused by stale cache.
-                                    MessageStore.setMessagesForRoom(room.jid, history.sortedBy { it.timestamp ?: it.date.time })
-                                    RoomStore.setHistoryPreloadState(room.jid, HistoryPreloadState.DONE)
-                                } else {
-                                    Log.d(TAG, "  ℹ️ No history found for ${room.jid}")
-                                    // Preserve existing cache if server returned empty page.
-                                    val cached = cachedMessagesBeforeSync[room.jid] ?: emptyList()
-                                    if (cached.isNotEmpty()) {
-                                        MessageStore.setMessagesForRoom(room.jid, cached)
-                                    }
-                                    RoomStore.setHistoryPreloadState(room.jid, HistoryPreloadState.DONE)
-                                }
-                            } catch (e: Exception) {
-                                Log.e(TAG, "Error loading messages for room ${room.jid}", e)
-                                RoomStore.setHistoryPreloadState(room.jid, HistoryPreloadState.ERROR)
-                            }
-                            Unit
-                        }
-                    }.awaitAll()
-                }
-                
-                processedIndex += batchSize
-                if (processedIndex < prioritizedRooms.size) {
-                    delay(80)
-                }
-            }
-
+            // Rooms are joined by the client's own sweep after every connect.
+            activeRoomJid?.let { xmppClient.promoteRoomHistory(it) }
+            HistoryPreloader.run(xmppClient)
             Log.d(TAG, "🏁 Finished batched history load")
             hasSyncedHistory = true
             

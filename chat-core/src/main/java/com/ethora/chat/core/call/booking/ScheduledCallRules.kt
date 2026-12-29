@@ -97,6 +97,21 @@ object ScheduledCallRules {
         return ((now + step + step - 1) / step) * step
     }
 
+    /** Caption key of the state pill. */
+    fun stateKey(phase: ScheduledCallPhase, startAt: String, now: Long): String = when (phase) {
+        ScheduledCallPhase.CANCELLED -> "booking.state.cancelled"
+        ScheduledCallPhase.ENDED -> "booking.state.ended"
+        ScheduledCallPhase.JOINABLE ->
+            if (now >= (parseInstant(startAt) ?: Long.MAX_VALUE)) "booking.state.inProgress" else "booking.state.startingSoon"
+        ScheduledCallPhase.UPCOMING -> "booking.state.upcoming"
+    }
+
+    const val TIME_STEP_MINUTES = 15L
+
+    /** Moves by whole local days (safe across a clock change). */
+    fun shiftDays(ms: Long, days: Long, zone: ZoneId): Long =
+        Instant.ofEpochMilli(ms).atZone(zone).plusDays(days).toInstant().toEpochMilli()
+
     fun displayTitle(title: String?, localizedDefault: String): String =
         title?.trim()?.takeIf { it.isNotEmpty() && it != DEFAULT_TITLE } ?: localizedDefault
 
@@ -139,12 +154,13 @@ object ScheduledCallRules {
         config?.videoCalls?.enabled == true && config.scheduledCalls?.enabled != false
 
     /**
-     * Web `canManageScheduledCall`: the creator, the room's creator, or the room owner. An
+     * Web `canManageScheduledCall`: the creator, the room's creator, its owner or a moderator. An
      * unknown creator grants nothing on its own.
      */
     fun canManage(userId: String?, callCreatedBy: String?, roomCreatedBy: String?, roomRole: String?): Boolean {
-        val me = userId?.takeIf { it.isNotBlank() } ?: return roomRole?.lowercase() == "owner"
-        return me == callCreatedBy || me == roomCreatedBy || roomRole?.lowercase() == "owner"
+        val roleAllows = roomRole?.lowercase() in setOf("owner", "moderator")
+        val me = userId?.takeIf { it.isNotBlank() } ?: return roleAllows
+        return roleAllows || me == callCreatedBy || me == roomCreatedBy
     }
 
     // ---- Room message ----

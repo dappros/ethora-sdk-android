@@ -148,9 +148,11 @@ fun dayStartIso(day: String, zone: ZoneId = ZoneId.systemDefault()): String? =
 fun dayEndIso(day: String, zone: ZoneId = ZoneId.systemDefault()): String? =
     parseDay(day)?.atTime(23, 59, 59, 999_000_000)?.atZone(zone)?.toInstant()?.toString()
 
-/** True when both days are set and the range runs backwards: no honest result. */
-fun isBackwardsDateRange(from: String, to: String): Boolean =
-    from.isNotEmpty() && to.isNotEmpty() && from > to
+/** False while a day is still being typed. */
+fun isValidDay(day: String): Boolean = parseDay(day) != null
+
+/** True when both days are complete and the range runs backwards: no honest result. */
+fun isBackwardsDateRange(from: String, to: String): Boolean = isValidDay(from) && isValidDay(to) && from > to
 
 /** Piece of a snippet: [match] parts are the highlighted query. */
 data class SnippetPart(val text: String, val match: Boolean)

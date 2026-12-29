@@ -35,6 +35,13 @@ interface RoomManagementAPI {
         @Path("chatName") chatName: String
     ): Response<MuteEnvelope>
 
+    /** Leave a chat: only the caller's own membership goes. */
+    @PUT("chats/my/{chatName}/leave")
+    suspend fun leaveRoom(
+        @Path("chatName") chatName: String,
+        @Body body: EmptyRequest = EmptyRequest()
+    ): Response<JsonElement>
+
     @POST("chats/reports/{chatName}")
     suspend fun reportRoom(
         @Path("chatName") chatName: String,
@@ -80,6 +87,15 @@ interface RoomManagementAPI {
         @Url url: String,
         @Query("xmppUsername") xmppUsername: String
     ): Response<JsonElement>
+
+    /** One page of a chat's members (`GET /v2/chats/users`), for rooms whose embedded list is capped. */
+    @GET
+    suspend fun getRoomUsers(
+        @Url url: String,
+        @Query("chatName") chatName: String,
+        @Query("limit") limit: Int,
+        @Query("offset") offset: Int
+    ): Response<JsonElement>
 }
 
 class EmptyRequest
@@ -91,6 +107,16 @@ data class MuteResult(val chatName: String? = null, val muted: Boolean? = null)
 data class ReportRoomRequest(val category: String, val text: String)
 
 data class BlockUserRequest(val user: String)
+
+/** One entry of the blocked users screen. */
+data class BlockedUser(
+    val xmppUsername: String,
+    val firstName: String? = null,
+    val lastName: String? = null,
+    val profileImage: String? = null
+) {
+    val displayName: String get() = "${firstName.orEmpty()} ${lastName.orEmpty()}".trim()
+}
 
 data class UsersAccessRequest(val chatName: String, val members: List<String>)
 
@@ -165,15 +191,56 @@ object RoomManagementAPIHelper {
         return muteFromEnvelope(response.body())
     }
 
-    /** Report a room. `category` is the English id sent to the API, `text` is optional detail. */
+    suspend fun leaveRoom(chatName: String, baseUrl: String = ChatStore.getEffectiveBaseUrl()) {
+        val response = api(baseUrl).leaveRoom(chatName)
+        if (!response.isSuccessful) throw Exception("Error leaving chat: ${response.code()}")
+    }
+
+    /**
+     * Report a room. `category` is the English id sent to the API, `text` is optional detail.
+     * Returns true when this chat had already been reported by the caller.
+     */
     suspend fun reportRoom(
         chatName: String,
         category: String,
         text: String = "",
         baseUrl: String = ChatStore.getEffectiveBaseUrl()
-    ) {
+    ): Boolean {
         val response = api(baseUrl).reportRoom(chatName, ReportRoomRequest(category, text))
-        if (!response.isSuccessful) throw Exception("Error reporting chat: ${response.code()}")
+        if (response.isSuccessful) return isAlreadyReported(response.body())
+        if (AuthAPIHelper.errorCodeOf(response.errorBody()?.string()) == "ALREADY_REPORTED") return true
+        throw Exception("Error reporting chat: ${response.code()}")
+    }
+
+    private const val MEMBERS_PAGE_LIMIT = 500
+    private const val MEMBERS_MAX_PAGES = 20
+    private const val MEMBERS_MAX_STALE_PAGES = 5
+
+    /**
+     * Every member of a chat. Pages can repeat users, so entries are merged by username;
+     * [onPage] gets the list as it grows.
+     */
+    suspend fun getAllMembers(
+        chatName: String,
+        baseUrl: String = ChatStore.getEffectiveBaseUrl(),
+        onPage: (List<RoomMember>) -> Unit = {}
+    ): List<RoomMember> {
+        val merged = LinkedHashMap<String, RoomMember>()
+        var offset = 0
+        var stale = 0
+        for (page in 0 until MEMBERS_MAX_PAGES) {
+            val response = api(baseUrl).getRoomUsers(v2UsersUrl(baseUrl), chatName, MEMBERS_PAGE_LIMIT, offset)
+            if (!response.isSuccessful) throw Exception("Error loading members: ${response.code()}")
+            val (rows, total) = memberPage(response.body())
+            if (rows.isEmpty()) break
+            val before = merged.size
+            parseMemberRows(rows).forEach { merged.putIfAbsent(it.xmppUsername ?: it.id, it) }
+            if (merged.size > before) onPage(merged.values.toList())
+            stale = if (merged.size > before) 0 else stale + 1
+            offset += rows.size
+            if (stale >= MEMBERS_MAX_STALE_PAGES || (total != null && offset >= total)) break
+        }
+        return merged.values.toList()
     }
 
     /** Add members to a room. Returns the members the server added (`results`). */
@@ -197,7 +264,6 @@ object RoomManagementAPIHelper {
         if (!response.isSuccessful) throw Exception("Error removing members: ${response.code()}")
     }
 
-    /** Delete a room on the server (moderators only). */
     /** PATCH room metadata; only the given fields are sent. Throws on 403/404 and other errors. */
     suspend fun patchRoom(
         chatName: String,
@@ -227,12 +293,17 @@ object RoomManagementAPIHelper {
     }
 
     /** xmppUsernames of the users the caller blocked (`items[].xmppUsername`). */
-    suspend fun getBlockedUsers(baseUrl: String = ChatStore.getEffectiveBaseUrl()): List<String> {
+    suspend fun getBlockedUsers(baseUrl: String = ChatStore.getEffectiveBaseUrl()): List<String> =
+        getBlockedProfiles(baseUrl).map { it.xmppUsername }
+
+    /** The users the caller blocked, with their names and pictures. */
+    suspend fun getBlockedProfiles(baseUrl: String = ChatStore.getEffectiveBaseUrl()): List<BlockedUser> {
         val response = api(baseUrl).getBlockedUsers()
         if (!response.isSuccessful) throw Exception("Error loading blocked users: ${response.code()}")
-        return blockedUsernames(response.body())
+        return blockedProfiles(response.body())
     }
 
+    /** Delete a room on the server (moderators only). */
     suspend fun deleteRoom(name: String, baseUrl: String = ChatStore.getEffectiveBaseUrl()) {
         val response = api(baseUrl).deleteRoom(DeleteRoomRequest(name))
         if (!response.isSuccessful) throw Exception("Error deleting room: ${response.code()}")
@@ -269,6 +340,12 @@ object RoomManagementAPIHelper {
         xmppUsername: String,
         baseUrl: String = ChatStore.getEffectiveBaseUrl()
     ): UserLookupOutcome {
+        when (ChatStore.getConfig()?.userLookupRoute) {
+            com.ethora.chat.core.config.UserLookupRoute.V2 -> return callV2(xmppUsername, baseUrl)
+            com.ethora.chat.core.config.UserLookupRoute.V1 ->
+                return (callV1(xmppUsername, baseUrl) as? V1Result.Done)?.outcome ?: UserLookupOutcome.Error
+            else -> Unit
+        }
         if (v1UnsupportedUntil > System.currentTimeMillis()) {
             return callV2(xmppUsername, baseUrl)
         }
@@ -369,7 +446,10 @@ internal fun parseUserPayload(data: JsonElement?): RoomMember? {
         firstName = firstName,
         lastName = lastName,
         xmppUsername = xmppUsername,
-        description = description
+        role = c.stringOrNull("role"),
+        banStatus = c.stringOrNull("banStatus"),
+        description = description,
+        profileImage = c.stringOrNull("profileImage")
     )
 }
 
@@ -420,15 +500,38 @@ private fun JsonObject.stringOrNull(key: String): String? {
 }
 
 /** `{items:[{xmppUsername}]}` or `{blockedUsers:[...]}` (also inside `result`) to xmppUsernames. */
-internal fun blockedUsernames(body: JsonElement?): List<String> {
+internal fun blockedUsernames(body: JsonElement?): List<String> = blockedProfiles(body).map { it.xmppUsername }
+
+internal fun blockedProfiles(body: JsonElement?): List<BlockedUser> {
     val root = body?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList()
     val holder = root.get("result")?.takeIf { it.isJsonObject }?.asJsonObject ?: root
     val items = (holder.get("items") ?: holder.get("blockedUsers"))?.takeIf { it.isJsonArray }?.asJsonArray ?: return emptyList()
     return items.mapNotNull { item ->
         when {
-            item.isJsonObject -> item.asJsonObject.get("xmppUsername")?.takeIf { it.isJsonPrimitive }?.asString
-            item.isJsonPrimitive -> item.asString
+            item.isJsonObject -> item.asJsonObject.let { o ->
+                o.stringOrNull("xmppUsername")?.let { name ->
+                    BlockedUser(name, o.stringOrNull("firstName"), o.stringOrNull("lastName"), o.stringOrNull("profileImage"))
+                }
+            }
+            item.isJsonPrimitive -> BlockedUser(item.asString)
             else -> null
-        }?.takeIf { it.isNotBlank() }
+        }?.takeIf { it.xmppUsername.isNotBlank() }
     }
 }
+
+/** `alreadyReported: true` in the body, or inside `result`. */
+internal fun isAlreadyReported(body: JsonElement?): Boolean {
+    val root = body?.takeIf { it.isJsonObject }?.asJsonObject ?: return false
+    fun JsonObject.flag() = get("alreadyReported")?.takeIf { it.isJsonPrimitive }?.asBoolean == true
+    return root.flag() || root.get("result")?.takeIf { it.isJsonObject }?.asJsonObject?.flag() == true
+}
+
+/** Raw rows (`items` or `results`) and the total of one member directory page. */
+internal fun memberPage(body: JsonElement?): Pair<List<JsonElement>, Int?> {
+    val root = body?.takeIf { it.isJsonObject }?.asJsonObject ?: return emptyList<JsonElement>() to null
+    val rows = (root.get("items")?.takeIf { it.isJsonArray } ?: root.get("results")?.takeIf { it.isJsonArray })?.asJsonArray
+    val total = root.get("total") ?: root.get("pagination")?.takeIf { it.isJsonObject }?.asJsonObject?.get("total")
+    return rows?.toList().orEmpty() to total?.takeIf { it.isJsonPrimitive }?.let { runCatching { it.asInt }.getOrNull() }
+}
+
+private fun parseMemberRows(rows: List<JsonElement>): List<RoomMember> = rows.mapNotNull { parseUserPayload(it) }

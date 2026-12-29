@@ -1,63 +1,128 @@
 package com.ethora.chat.ui.components
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.spring
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
+import androidx.compose.ui.input.pointer.changedToUp
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalUriHandler
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.style.TextDecoration
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Done
-import androidx.compose.material.icons.filled.DoneAll
-import androidx.compose.material.icons.filled.ErrorOutline
-import androidx.compose.material.icons.filled.Schedule
-import androidx.compose.ui.graphics.Color
-import coil3.compose.AsyncImage
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import com.ethora.chat.core.e2ee.OmemoStanzas
 import com.ethora.chat.core.models.Message
 import com.ethora.chat.core.models.MessageAttachments
+import com.ethora.chat.core.models.Moderation
+import com.ethora.chat.core.models.ReactionMessage
 import com.ethora.chat.core.models.User
 import com.ethora.chat.core.models.withAttachment
+import com.ethora.chat.core.reactions.ReactionEmojis
+import com.ethora.chat.core.store.BlockedUsers
+import com.ethora.chat.core.store.ChatLinks
+import com.ethora.chat.core.store.ChatStore
 import com.ethora.chat.core.store.PendingMediaSendStatus
-import com.ethora.chat.ui.styling.LocalChatThemeOverrides
-import java.util.regex.Pattern
+import com.ethora.chat.core.store.ReceiptInfo
+import com.ethora.chat.core.store.ReceiptState
+import com.ethora.chat.core.store.SenderDirectory
+import com.ethora.chat.core.store.SuspendedPeers
+import com.ethora.chat.core.text.MessageMarkdown
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import com.ethora.chat.ui.styling.chatPalette
+import com.ethora.chat.ui.styling.isDarkSurface
+import java.util.Date
+import kotlin.math.roundToInt
+
+private const val LONG_PRESS_MS = 350L
+private const val BUBBLE_MAX_SHARE = 0.85f
+private const val BUBBLE_MIN_SHARE = 0.3f
+
+/** Who wrote [user]'s messages, by the room directory. [resolved] is false while only an id is known. */
+internal class Sender(val name: String, val photo: String?, val resolved: Boolean)
+
+@Composable
+internal fun rememberSender(user: User): Sender {
+    val people by SenderDirectory.people.collectAsState()
+    val t = rememberChatTranslator()
+    val name = remember(user, people) { SenderDirectory.nameOf(user, people) }
+    val key = SenderDirectory.keyOf(user.xmppUsername ?: user.id)
+    val photo = key?.let { people[it]?.photo }?.takeIf { it.isNotBlank() && it != "none" } ?: user.profileImage
+    return Sender(name ?: t("user.unknown"), photo, name != null)
+}
 
 /**
- * Message bubble component with user avatars and grouping
+ * One message of a conversation: the sender's picture, the bubble, its reactions and thread pill.
+ * Same look and gestures as RN `Message`.
  */
 @Composable
 fun MessageBubble(
@@ -66,18 +131,19 @@ fun MessageBubble(
     parentMessage: Message? = null,
     showAvatar: Boolean = true,
     showUsername: Boolean = true,
-    showTimestamp: Boolean = true,
+    /** Unused: every bubble shows its time. Kept for callers. */
+    @Suppress("UNUSED_PARAMETER") showTimestamp: Boolean = true,
     onMediaClick: ((Message) -> Unit)? = null,
     /**
-     * Tap on one file of a message: (message, index in message.attachments).
-     * Takes precedence over [onMediaClick] for multi-file messages, so the viewer can
-     * swipe across the album.
+     * Tap on one file of a media message, with its index in the message's attachments.
+     * Falls back to [onMediaClick] when null.
      */
     onAttachmentClick: ((Message, Int) -> Unit)? = null,
     onLongPress: ((tapX: Float, tapY: Float, boundsLeft: Float, boundsTop: Float, boundsRight: Float, boundsBottom: Float) -> Unit)? = null,
+    /** Tap on the failed status, with the bubble's bounds. [onRetry] wins when both are set. */
     onFailedClick: ((tapX: Float, tapY: Float, boundsLeft: Float, boundsTop: Float, boundsRight: Float, boundsBottom: Float) -> Unit)? = null,
     onAvatarClick: ((User) -> Unit)? = null,
-    /** Tapping the quote of a reply: the parent message (web: jump to the replied message). */
+    /** Tap on the quote of a reply. Null opens the thread ([onOpenThread]). */
     onQuoteClick: ((Message) -> Unit)? = null,
     pendingMediaStatus: PendingMediaSendStatus? = null,
     sendFailed: Boolean = false,
@@ -92,798 +158,618 @@ fun MessageBubble(
     /** Replies that belong to this message's thread, shown as a pill under a root. */
     threadReplyCount: Int = 0,
     /** Delivery/read state for own messages (web tickInfo). Null renders plain "sent". */
-    receiptInfo: com.ethora.chat.core.store.ReceiptInfo? = null,
-    modifier: Modifier = Modifier
+    receiptInfo: ReceiptInfo? = null,
+    modifier: Modifier = Modifier,
+    /** Sends a failed message again. */
+    onRetry: (() -> Unit)? = null,
+    /** People in the thread, for the pictures on its pill. */
+    threadUsers: List<User> = emptyList(),
+    /** Not drawn but still laid out: the long-press menu shows a copy instead. */
+    hidden: Boolean = false,
+    /** Flashes a ring around the bubble: the message a jump landed on. */
+    highlighted: Boolean = false
 ) {
-    val density = LocalDensity.current
-    var rowCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var bubbleCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-    var surfaceCoordinates by remember { mutableStateOf<LayoutCoordinates?>(null) }
-
-    // Press-feedback scale. While the finger is down on this bubble, scale
-    // up slightly so the user can tell *which* bubble they're holding —
-    // resolves the "context menu opens for the wrong message" feel when
-    // bubbles are stacked tightly. Spring keeps it cheap and natural.
-    var isPressed by remember { mutableStateOf(false) }
-    val pressScale by animateFloatAsState(
-        targetValue = if (isPressed) 1.04f else 1f,
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 400f),
-        label = "bubble-press-scale"
-    )
-
-    // Long-press dispatcher. The Row's `pointerInput` calls this with the
-    // real finger offset; child composables (e.g. the text body) that have
-    // their own gesture detectors and would otherwise swallow long-press
-    // can call this with `tapOffset = null` to use the bubble centre as
-    // the synthetic origin. Either way, the menu lands at sensible
-    // coordinates because the bounds come from `surfaceCoordinates`.
-    val triggerLongPress: (tapOffset: Offset?) -> Unit = trigger@{ tapOffset ->
-        val handler = onLongPress ?: return@trigger
-        val rowCoords = rowCoordinates
-        val coordsForBounds = surfaceCoordinates ?: bubbleCoordinates ?: rowCoords
-        if (coordsForBounds != null) {
-            val topLeft = coordsForBounds.localToRoot(Offset(0f, 0f))
-            val bottomRight = coordsForBounds.localToRoot(
-                Offset(coordsForBounds.size.width.toFloat(), coordsForBounds.size.height.toFloat())
-            )
-            val tapRoot = if (tapOffset != null && rowCoords != null) {
-                rowCoords.localToRoot(tapOffset)
-            } else {
-                Offset((topLeft.x + bottomRight.x) / 2f, (topLeft.y + bottomRight.y) / 2f)
-            }
-            handler.invoke(
-                tapRoot.x, tapRoot.y,
-                topLeft.x, topLeft.y, bottomRight.x, bottomRight.y
-            )
-        } else if (tapOffset != null) {
-            handler.invoke(
-                tapOffset.x, tapOffset.y,
-                tapOffset.x, tapOffset.y, tapOffset.x, tapOffset.y
-            )
-        }
-    }
-
-    val overrides = LocalChatThemeOverrides.current
-    val outgoingBubbleColor = overrides.outgoingBubbleBackground ?: MaterialTheme.colorScheme.primary
-    val incomingBubbleColor = overrides.incomingBubbleBackground ?: MaterialTheme.colorScheme.surfaceVariant
-    val outgoingTextColor = overrides.outgoingBubbleText ?: MaterialTheme.colorScheme.onPrimary
-    val incomingTextColor = overrides.incomingBubbleText ?: MaterialTheme.colorScheme.onSurfaceVariant
-    val tsT = com.ethora.chat.ui.i18n.rememberChatTranslator()
-    val blockedIds by com.ethora.chat.core.store.BlockedUsers.ids.collectAsState()
-    val suspendedPeers by com.ethora.chat.core.store.SuspendedPeers.suspended.collectAsState()
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    val blockedIds by BlockedUsers.ids.collectAsState()
+    val suspendedPeers by SuspendedPeers.suspended.collectAsState()
     val senderXmpp = message.user.xmppUsername ?: message.user.id
     // A blocked sender's message is a muted row (web F8); the day separator stays outside.
-    if (!isUser && blockedIds.isNotEmpty() && com.ethora.chat.core.store.BlockedUsers.isBlocked(senderXmpp)) {
+    if (!isUser && blockedIds.isNotEmpty() && BlockedUsers.isBlocked(senderXmpp)) {
         Text(
-            text = "${tsT("message.blockedUserName")}: ${tsT("message.blockedUser")}",
-            style = MaterialTheme.typography.bodySmall,
+            text = "${t("message.blockedUserName")}: ${t("message.blockedUser")}",
+            fontSize = 12.sp,
             fontStyle = FontStyle.Italic,
-            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f),
+            color = palette.textMuted,
             modifier = modifier.fillMaxWidth().padding(horizontal = 24.dp, vertical = 4.dp)
         )
         return
     }
-    val senderSuspended = !isUser && !message.senderMasked &&
-        senderXmpp.substringBefore('@') in suspendedPeers
+
+    val sender = rememberSender(message.user)
+    val deleted = message.isDeleted == true
+    val bubble = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    fun withBounds(tap: Offset?, handler: (Float, Float, Float, Float, Float, Float) -> Unit) {
+        val at = bubble[0]?.takeIf { it.isAttached } ?: return
+        val topLeft = at.localToRoot(Offset.Zero)
+        val end = at.localToRoot(Offset(at.size.width.toFloat(), at.size.height.toFloat()))
+        val finger = tap?.let { at.localToRoot(it) } ?: Offset((topLeft.x + end.x) / 2, (topLeft.y + end.y) / 2)
+        handler(finger.x, finger.y, topLeft.x, topLeft.y, end.x, end.y)
+    }
 
     Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp, vertical = 2.dp)
-            .onGloballyPositioned { rowCoordinates = it }
-            // Key on body too — after an edit, only `body` changes (id is
-            // stable), and without re-keying the gesture detector keeps the
-            // original closure with the pre-edit `message`. That stale capture
-            // is what caused long-press → Copy to put the OLD text on the
-            // clipboard after an edit.
-            .pointerInput(message.id, message.body) {
-                detectTapGestures(
-                    onPress = {
-                        isPressed = true
-                        try { tryAwaitRelease() } finally { isPressed = false }
-                    },
-                    onTap = { offset ->
-                        if (sendFailed && onFailedClick != null) {
-                            val rowCoords = rowCoordinates
-                            val coordsForBounds = surfaceCoordinates ?: bubbleCoordinates ?: rowCoords
-                            if (coordsForBounds != null) {
-                                val tapRoot = (rowCoords ?: coordsForBounds).localToRoot(Offset(offset.x, offset.y))
-                                val topLeft = coordsForBounds.localToRoot(Offset(0f, 0f))
-                                val bottomRight = coordsForBounds.localToRoot(Offset(coordsForBounds.size.width.toFloat(), coordsForBounds.size.height.toFloat()))
-                                onFailedClick.invoke(
-                                    tapRoot.x, tapRoot.y,
-                                    topLeft.x, topLeft.y, bottomRight.x, bottomRight.y
-                                )
-                            }
-                        }
-                    },
-                    onLongPress = { offset -> triggerLongPress(offset) }
-                )
-            },
+        modifier = modifier.fillMaxWidth().padding(10.dp),
         horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
         verticalAlignment = Alignment.Bottom
     ) {
-        // Avatar for received messages (left side) - only show for other users
-        if (!isUser) {
-            if (showAvatar && message.senderMasked) {
-                MaskedSenderAvatar(modifier = Modifier.size(40.dp))
-                Spacer(modifier = Modifier.width(12.dp))
-            } else if (showAvatar) {
-                UserAvatar(
-                    user = message.user,
-                    modifier = Modifier
-                        .size(40.dp)
-                        .clickable(enabled = onAvatarClick != null && message.user.name != "Deleted User") {
-                            onAvatarClick?.invoke(message.user)
-                        }
-                )
-                Spacer(modifier = Modifier.width(12.dp))
+        if (!isUser && showAvatar) {
+            if (message.senderMasked) {
+                MaskedSenderAvatar(Modifier.size(40.dp))
             } else {
-                Spacer(modifier = Modifier.width(52.dp))
+                ChatAvatar(
+                    name = sender.name,
+                    imageUrl = sender.photo,
+                    size = 40.dp,
+                    onClick = onAvatarClick?.takeIf { message.user.name != "Deleted User" }?.let { open -> { open(message.user) } }
+                )
             }
+            Spacer(Modifier.width(10.dp))
         }
-        
         Column(
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .widthIn(max = 280.dp)
-                .onGloballyPositioned { bubbleCoordinates = it },
+            modifier = Modifier.weight(1f, fill = false),
             horizontalAlignment = if (isUser) Alignment.End else Alignment.Start
         ) {
-            // Username - only show if showUsername is true and not from user
-            if (!isUser && showUsername) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = if (message.senderMasked) tsT("user.suspendedAccount") else message.user.fullName,
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontWeight = FontWeight.Medium
-                        ),
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.75f),
-                        modifier = Modifier.padding(start = 8.dp, bottom = 6.dp)
-                    )
-                    if (senderSuspended) SuspendedBadge(modifier = Modifier.padding(start = 6.dp, bottom = 6.dp))
-                }
-            }
-            
-            Surface(
+            MessageBubbleContent(
+                message = message,
+                isUser = isUser,
+                parentMessage = parentMessage,
+                sender = sender.takeIf { showUsername },
+                senderSuspended = !isUser && !message.senderMasked && senderXmpp.substringBefore('@') in suspendedPeers,
+                pendingMediaStatus = pendingMediaStatus,
+                sendFailed = sendFailed,
+                receiptInfo = receiptInfo,
+                onAttachmentClick = { msg, index ->
+                    if (onAttachmentClick != null) {
+                        onAttachmentClick(msg, index)
+                    } else {
+                        MessageAttachments.forMessage(msg).getOrNull(index)?.let { onMediaClick?.invoke(msg.withAttachment(it)) }
+                    }
+                },
+                onOpenedFileClick = onMediaClick,
+                onQuoteClick = parentMessage?.let { parent -> onQuoteClick?.let { open -> { open(parent) } } } ?: onOpenThread,
+                onRetry = onRetry ?: onFailedClick?.let { handler -> { withBounds(null, handler) } },
                 modifier = Modifier
-                    .scale(pressScale)
-                    .clip(
-                        RoundedCornerShape(
-                            topStart = 20.dp,
-                            topEnd = 20.dp,
-                            bottomStart = if (isUser) 20.dp else (if (showAvatar) 4.dp else 20.dp),
-                            bottomEnd = if (isUser) (if (showAvatar) 4.dp else 20.dp) else 20.dp
-                        )
-                    )
-                    .onGloballyPositioned { surfaceCoordinates = it },
-                // Deleted bubbles render in a neutral, dimmed gray regardless
-                // of sender — keeping the full primary colour for a deleted
-                // own-message read as a normal active bubble. Match Telegram /
-                // WhatsApp style.
-                color = if (message.isDeleted == true)
-                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
-                else if (isUser)
-                    outgoingBubbleColor
-                else
-                    incomingBubbleColor,
-                shadowElevation = if (message.isDeleted == true) 0.dp else if (isUser) 3.dp else 1.dp,
-                tonalElevation = 0.dp
-            ) {
-                // Per-message status indicators. Each MessageBubble renders its
-                // OWN marker derived from this bubble's own `message` plus the
-                // per-message `sendFailed` / `pendingMediaStatus` props (both
-                // resolved at the call site by id-matching the queue, see
-                // ChatRoomView). There is NO shared "isSending" flag across
-                // bubbles — sending one message must not flip every other own
-                // bubble.
-                //
-                //   pending          → clock icon (in flight)
-                //   sendFailed       → error icon + outside "Sending failed" copy
-                //   confirmed (sent) → green DoneAll
-                //
-                // States are mutually exclusive:
-                //   isPendingState && !sendFailed && !mediaUploadInProgress
-                //   sendFailed (overrides pending)
-                //   showSentIcon = own && !pending && !mediaInFlight && !sendFailed
-                val mediaInFlight = pendingMediaStatus == PendingMediaSendStatus.QUEUED ||
-                    pendingMediaStatus == PendingMediaSendStatus.UPLOADING ||
-                    pendingMediaStatus == PendingMediaSendStatus.READY_TO_SEND
-                val showSendingIcon = isUser
-                    && message.isDeleted != true
-                    && !sendFailed
-                    && (message.pending == true || mediaInFlight)
-                val showFailedIcon = isUser && sendFailed && message.isDeleted != true
-                val showSentIcon = isUser
-                    && message.pending != true
-                    && pendingMediaStatus == null
-                    && !sendFailed
-                    && message.isDeleted != true
-                Column {
-                    // Check if message is deleted
-                    if (message.isDeleted == true) {
-                        // Show deleted message UI (matches web: DeletedMessage component)
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            // Delete icon container
-                            Surface(
-                                shape = RoundedCornerShape(7.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                modifier = Modifier.size(28.dp)
-                            ) {
-                                Box(
-                                    modifier = Modifier.fillMaxSize(),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Delete,
-                                        contentDescription = "Deleted",
-                                        modifier = Modifier.size(18.dp),
-                                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)
-                                    )
-                                }
-                            }
-                            Text(
-                                text = "This message was deleted.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
-                                fontStyle = FontStyle.Italic
-                            )
-                        }
-                    } else ModeratedBody(message.moderation ?: com.ethora.chat.core.models.Moderation("none")) {
-                        Column {
-                            // Show quoted message if it exists
-                            parentMessage?.let { parent ->
-                                QuotedMessage(
-                                    message = parent,
-                                    isUser = isUser,
-                                    // A quote jumps to the quoted message; without a jump handler it opens the thread.
-                                    onClick = onQuoteClick?.let { open -> { open(parent) } } ?: onOpenThread,
-                                    modifier = Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp)
-                                )
-                            }
-
-                            if (message.isMediafile == "true") {
-                                // Media: an album for two or more visual files, file rows for the rest,
-                                // then the caption typed with them (web MediaCaption).
-                                val attachments = remember(message) { MessageAttachments.forMessage(message) }
-                                val partition = remember(attachments) { MessageAttachments.partition(attachments) }
-                                SensitiveMediaGate(message = message, isOwn = isUser) {
-                                Column(
-                                    modifier = Modifier
-                                        .padding(horizontal = 8.dp, vertical = 8.dp)
-                                        .testTag(MessageBubbleTestTags.MEDIA_CONTENT)
-                                ) {
-                                    if (partition.tiles.isNotEmpty()) {
-                                        AlbumGrid(
-                                            tiles = partition.tiles,
-                                            onTileClick = { index ->
-                                                if (onAttachmentClick != null) {
-                                                    onAttachmentClick.invoke(message, index)
-                                                } else {
-                                                    onMediaClick?.invoke(message.withAttachment(attachments[index]))
-                                                }
-                                            }
-                                        )
-                                        if (partition.rows.isNotEmpty()) Spacer(modifier = Modifier.height(4.dp))
-                                    }
-                                    partition.rows.forEachIndexed { rowPosition, row ->
-                                        if (rowPosition > 0) Spacer(modifier = Modifier.height(4.dp))
-                                        MediaMessage(
-                                            message = message.withAttachment(row.attachment),
-                                            isUser = isUser,
-                                            onMediaClick = { msg ->
-                                                if (onAttachmentClick != null) {
-                                                    onAttachmentClick.invoke(message, row.index)
-                                                } else {
-                                                    onMediaClick?.invoke(msg)
-                                                }
-                                            }
-                                        )
-                                    }
-                                    message.caption?.takeIf { it.isNotBlank() }?.let { caption ->
-                                        Text(
-                                            text = caption,
-                                            style = MaterialTheme.typography.bodyMedium,
-                                            color = if (isUser) outgoingTextColor else incomingTextColor,
-                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                        )
-                                    }
-                                }
-                                }
-                            } else {
-                                // Show text message with formatting
-                                MessageTranslationBlock(
-                                    message = message,
-                                    isUser = isUser,
-                                    accentColor = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp)
-                                ) { text ->
-                                    FormattedMessageText(
-                                        text = text,
-                                        modifier = Modifier,
-                                        textColor = if (isUser) outgoingTextColor else incomingTextColor,
-                                        lineHeight = MaterialTheme.typography.bodyMedium.lineHeight * 1.4,
-                                        onLongPress = { triggerLongPress(null) },
-                                        onPressChange = { isPressed = it }
-                                    )
-                                }
-                                val firstUrl = remember(message.body) { extractFirstUrl(message.body) }
-                                if (!firstUrl.isNullOrBlank()) {
-                                    UrlPreviewCard(
-                                        url = firstUrl,
-                                        isUser = isUser,
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    // Time renders on every bubble inside, regardless of the
-                    // `showTimestamp` grouping flag, so each message carries
-                    // its own time + (own-only) sent indicator.
-                    Row(
-                        modifier = Modifier
-                            .align(Alignment.End)
-                            .padding(end = 10.dp, start = 10.dp, bottom = 6.dp, top = 0.dp),
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        if (message.isEdited == true && message.isDeleted != true) {
-                            Text(
-                                text = "edited",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (isUser) outgoingTextColor.copy(alpha = 0.7f) else incomingTextColor.copy(alpha = 0.6f),
-                                fontStyle = FontStyle.Italic
-                            )
-                        }
-                        Text(
-                            text = formatTime(message.date),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = when {
-                                message.isDeleted == true ->
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
-                                isUser ->
-                                    outgoingTextColor.copy(alpha = 0.7f)
-                                else ->
-                                    incomingTextColor.copy(alpha = 0.6f)
-                            }
-                        )
-                        if (showSendingIcon) {
-                            Icon(
-                                imageVector = Icons.Default.Schedule,
-                                contentDescription = "Sending",
-                                tint = outgoingTextColor.copy(alpha = 0.75f),
-                                modifier = Modifier
-                                    .size(14.dp)
-                                    .testTag(MessageBubbleTestTags.STATUS_SENDING)
-                            )
-                        }
-                        if (showFailedIcon) {
-                            Icon(
-                                imageVector = Icons.Default.ErrorOutline,
-                                contentDescription = "Send failed",
-                                tint = MaterialTheme.colorScheme.error,
-                                modifier = Modifier
-                                    .size(14.dp)
-                                    .testTag(MessageBubbleTestTags.STATUS_FAILED)
-                            )
-                        }
-                        if (showSentIcon) {
-                            // Web parity: single grey tick = sent, double grey = delivered,
-                            // double brand blue = read.
-                            val receiptState = receiptInfo?.state ?: com.ethora.chat.core.store.ReceiptState.SENT
-                            Icon(
-                                imageVector = if (receiptState == com.ethora.chat.core.store.ReceiptState.SENT) {
-                                    Icons.Default.Done
-                                } else {
-                                    Icons.Default.DoneAll
-                                },
-                                contentDescription = when (receiptState) {
-                                    com.ethora.chat.core.store.ReceiptState.SENT -> "Sent"
-                                    com.ethora.chat.core.store.ReceiptState.DELIVERED -> "Delivered"
-                                    com.ethora.chat.core.store.ReceiptState.SEEN -> "Read"
-                                },
-                                tint = if (receiptState == com.ethora.chat.core.store.ReceiptState.SEEN) {
-                                    Color(0xFF0052CD)
-                                } else {
-                                    Color(0xFF8C8C8C)
-                                },
-                                modifier = Modifier
-                                    .size(14.dp)
-                                    .testTag(MessageBubbleTestTags.STATUS_SENT)
-                            )
-                        }
-                    }
-                }
-            }
-    
-    // Reactions: chips under the bubble (web MessageReaction)
-    if (showReactions && message.isDeleted != true) {
-        message.reaction?.let { reactions ->
-            if (reactions.isNotEmpty()) {
+                    .onGloballyPositioned { bubble[0] = it }
+                    .alpha(if (hidden) 0f else 1f)
+                    .highlightRing(highlighted, palette.primary)
+                    .bubbleGestures(onLongPress?.takeIf { !deleted }?.let { handler -> { tap -> withBounds(tap, handler) } })
+            )
+            val reactions = message.reaction.orEmpty().takeIf { showReactions && !deleted }.orEmpty()
+            val hasThread = threadReplyCount > 0 && onOpenThread != null && !deleted
+            if (reactions.isNotEmpty() || hasThread) {
                 ReactionsRow(
                     reactions = reactions,
                     isUser = isUser,
                     currentUserLocalPart = currentUserLocalPart,
                     onToggle = onReactionToggle,
-                    modifier = Modifier.padding(top = 4.dp, start = 8.dp, end = 8.dp)
+                    threadReplyCount = if (hasThread) threadReplyCount else 0,
+                    threadUsers = threadUsers,
+                    onOpenThread = onOpenThread
                 )
             }
         }
     }
+}
 
-    // Thread pill: replies to this message (web thread reply count on the root)
-    if (threadReplyCount > 0 && onOpenThread != null && message.isDeleted != true) {
-        Text(
-            text = if (threadReplyCount == 1) "1 reply" else "$threadReplyCount replies",
-            style = MaterialTheme.typography.labelMedium,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.primary,
-            modifier = Modifier
-                .padding(top = 4.dp, start = 12.dp, end = 12.dp)
-                .clickable(onClickLabel = "Open thread") { onOpenThread() }
-                .padding(horizontal = 4.dp, vertical = 2.dp)
-        )
+/** Shows in 150 ms and fades over the rest of the second. */
+private fun Modifier.highlightRing(active: Boolean, color: Color): Modifier = composed {
+    val strength = remember { Animatable(0f) }
+    LaunchedEffect(active) {
+        if (!active) return@LaunchedEffect
+        strength.animateTo(1f, tween(150))
+        strength.animateTo(0f, tween(850))
     }
-            
-    // Sending/failed status text stays OUTSIDE the bubble so the longer
-            // "Sending failed. Tap to retry or delete." copy doesn't have to
-            // squeeze into a small bubble. Timestamp and sent indicator now
-            // render inside the bubble (above), WhatsApp-style.
-            //
-            // NOT gated on `showTimestamp` — every bubble owns its own
-            // pending/failed marker. The previous gating dropped the failure
-            // copy on any failed message that wasn't the last in a same-sender
-            // group, so a failed bubble sandwiched between confirmed messages
-            // looked identical to a sent one.
-            if (isUser && (message.pending == true || pendingMediaStatus != null || sendFailed)) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (sendFailed && message.failedReason == com.ethora.chat.core.models.Message.FAILED_PEER_SUSPENDED) {
-                            tsT("peer.suspended.notDelivered")
-                        } else if (sendFailed) {
-                            "⚠ Sending failed. Tap to retry or delete."
-                        } else {
-                            when (pendingMediaStatus) {
-                                PendingMediaSendStatus.FAILED_WAITING_RETRY -> "failed, will retry"
-                                PendingMediaSendStatus.PERMANENTLY_FAILED -> "failed"
-                                PendingMediaSendStatus.READY_TO_SEND -> "retrying..."
-                                PendingMediaSendStatus.UPLOADING -> "sending..."
-                                PendingMediaSendStatus.QUEUED -> "sending..."
-                                PendingMediaSendStatus.SENT,
-                                null -> "sending..."
-                            }
-                        },
-                        style = MaterialTheme.typography.labelSmall,
-                        color = if (sendFailed) {
-                            MaterialTheme.colorScheme.error
-                        } else {
-                            MaterialTheme.colorScheme.onSurface.copy(alpha = 0.5f)
+    drawWithContent {
+        drawContent()
+        if (strength.value > 0f) {
+            val radius = CornerRadius(10.dp.toPx())
+            drawRoundRect(color.copy(alpha = 0.13f * strength.value), cornerRadius = radius)
+            drawRoundRect(color.copy(alpha = strength.value), cornerRadius = radius, style = Stroke(2.dp.toPx()))
+        }
+    }
+}
+
+/** Width of a bubble: from [minShare] to 85% of the space it is given. */
+internal fun Modifier.bubbleWidth(minShare: Float = BUBBLE_MIN_SHARE): Modifier = layout { measurable, constraints ->
+    val max = (constraints.maxWidth * BUBBLE_MAX_SHARE).roundToInt()
+    val placeable = measurable.measure(
+        constraints.copy(minWidth = (constraints.maxWidth * minShare).roundToInt().coerceAtMost(max), maxWidth = max)
+    )
+    layout(placeable.width, placeable.height) { placeable.place(0, 0) }
+}
+
+/**
+ * Long press anywhere on the bubble, links and media included, and a tap that closes the keyboard.
+ * It watches the touch before the children do and, once it fires, takes the rest of it from them,
+ * so nothing under the finger is also tapped.
+ */
+private fun Modifier.bubbleGestures(onLongPress: ((Offset) -> Unit)?): Modifier = composed {
+    val haptic = LocalHapticFeedback.current
+    val focus = LocalFocusManager.current
+    val latest by rememberUpdatedState(onLongPress)
+    pointerInput(Unit) { detectTapGestures { focus.clearFocus() } }
+        .pointerInput(Unit) {
+            val slop = 12.dp.toPx()
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                if (latest == null) return@awaitEachGesture
+                try {
+                    withTimeout(LONG_PRESS_MS) {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull { it.id == down.id }
+                            if (event.changes.size > 1 || change == null || change.changedToUp() ||
+                                (change.position - down.position).getDistance() > slop
+                            ) return@withTimeout
                         }
-                    )
+                    }
+                } catch (_: PointerEventTimeoutCancellationException) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    latest?.invoke(down.position)
+                    do {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
                 }
             }
         }
-
-        // No avatar for sent messages (right side) - user's own messages don't show avatar
-        if (isUser) {
-            Spacer(modifier = Modifier.width(12.dp))
-        }
-    }
 }
 
-/**
- * User avatar component
- */
+/** The bubble alone. The long-press menu draws a second one over its scrim. */
 @Composable
-fun UserAvatar(
-    user: com.ethora.chat.core.models.User,
-    modifier: Modifier = Modifier
-) {
-    val avatarUrl = user.profileImage
-    val initials = remember(user.id, user.firstName, user.lastName, user.name, user.username) {
-        val firstName = user.firstName
-        val lastName = user.lastName
-        val name = user.name
-        val username = user.username
-        
-        when {
-            !firstName.isNullOrBlank() -> firstName.first().uppercase()
-            !lastName.isNullOrBlank() -> lastName.first().uppercase()
-            !name.isNullOrBlank() -> name.first().uppercase()
-            !username.isNullOrBlank() -> username.first().uppercase()
-            else -> user.id.firstOrNull()?.uppercase() ?: "?"
-        }
-    }
-    
-    var imageLoadFailed by remember(avatarUrl) { mutableStateOf(false) }
-    
-    val hasValidAvatarUrl = avatarUrl != null && 
-            avatarUrl.isNotBlank() && 
-            avatarUrl != "none" && 
-            avatarUrl.isNotEmpty()
-    
-    val shouldShowImage = hasValidAvatarUrl && !imageLoadFailed
-    val shouldShowPlaceholder = !shouldShowImage
-    
-    android.util.Log.d("UserAvatar", "Rendering avatar for ${user.fullName}, profileImage: ${avatarUrl?.take(50)}, shouldShowImage: $shouldShowImage, shouldShowPlaceholder: $shouldShowPlaceholder, initials: $initials")
-    
-    Surface(
-        modifier = modifier.clip(CircleShape),
-        color = MaterialTheme.colorScheme.primaryContainer,
-        shadowElevation = 1.dp,
-        tonalElevation = 0.dp
-    ) {
-        Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            // Show placeholder text when no image or image failed
-            if (shouldShowPlaceholder) {
-                Text(
-                    text = initials,
-                    style = MaterialTheme.typography.labelLarge.copy(
-                        fontWeight = FontWeight.Medium
-                    ),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-            }
-            
-            // Show image if available and not failed
-            if (shouldShowImage) {
-                AsyncImage(
-                    model = avatarUrl,
-                    contentDescription = user.fullName,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
-                    onError = {
-                        android.util.Log.w("UserAvatar", "Failed to load image: $avatarUrl, showing placeholder")
-                        imageLoadFailed = true
-                    },
-                    onSuccess = {
-                        android.util.Log.d("UserAvatar", "Successfully loaded image: $avatarUrl")
-                        imageLoadFailed = false
-                    }
-                )
-            }
-        }
-    }
-}
-
-/**
- * Formatted message text with Markdown and autolink support.
- *
- * Uses plain `Text` + a single `pointerInput` (instead of `ClickableText`)
- * so that long-press anywhere on the bubble's text reaches the bubble-level
- * long-press handler. `ClickableText` registers a `detectTapGestures` block
- * even when only `onTap` is provided, which consumes the full press-and-
- * hold lifecycle and prevents the parent Row's detector from firing — the
- * symptom users reported as "context menu only opens when I long-press the
- * timestamp or the padding, not the text itself."
- */
-@Composable
-private fun FormattedMessageText(
-    text: String,
+internal fun MessageBubbleContent(
+    message: Message,
+    isUser: Boolean,
+    parentMessage: Message?,
+    /** Whose name to write on top; null hides it. */
+    sender: Sender?,
+    senderSuspended: Boolean,
+    pendingMediaStatus: PendingMediaSendStatus?,
+    sendFailed: Boolean,
+    receiptInfo: ReceiptInfo?,
     modifier: Modifier = Modifier,
-    textColor: androidx.compose.ui.graphics.Color,
-    lineHeight: androidx.compose.ui.unit.TextUnit,
-    onLongPress: (() -> Unit)? = null,
-    onPressChange: ((Boolean) -> Unit)? = null
+    onAttachmentClick: (Message, Int) -> Unit = { _, _ -> },
+    onOpenedFileClick: ((Message) -> Unit)? = null,
+    onQuoteClick: (() -> Unit)? = null,
+    onRetry: (() -> Unit)? = null,
+    /** The copy in the long-press menu: it fills the width measured for the original. */
+    isCopy: Boolean = false
 ) {
-    val uriHandler = LocalUriHandler.current
-    val annotatedText = remember(text) {
-        buildFormattedText(text, textColor)
-    }
-    var layoutResult by remember { mutableStateOf<androidx.compose.ui.text.TextLayoutResult?>(null) }
-
-    Text(
-        text = annotatedText,
-        modifier = modifier.pointerInput(annotatedText, onLongPress, onPressChange) {
-            detectTapGestures(
-                onPress = {
-                    onPressChange?.invoke(true)
-                    try { tryAwaitRelease() } finally { onPressChange?.invoke(false) }
-                },
-                onLongPress = { onLongPress?.invoke() },
-                onTap = { tapOffset ->
-                    val layout = layoutResult ?: return@detectTapGestures
-                    val charOffset = layout.getOffsetForPosition(tapOffset)
-                    annotatedText.getStringAnnotations(tag = "URL", start = charOffset, end = charOffset)
-                        .firstOrNull()
-                        ?.let { annotation ->
-                            if (!com.ethora.chat.core.store.ChatLinks.handle(annotation.item)) runCatching { uriHandler.openUri(annotation.item) }
-                        }
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    val deleted = message.isDeleted == true
+    val isMedia = message.isMediafile == "true" && !deleted
+    val ink = if (isUser) palette.messageTextUser else palette.messageText
+    Column(
+        modifier = modifier
+            .then(if (isCopy) Modifier.fillMaxWidth() else Modifier.bubbleWidth(if (isMedia) 0f else BUBBLE_MIN_SHARE))
+            .clip(
+                RoundedCornerShape(
+                    topStart = 10.dp, topEnd = 10.dp,
+                    bottomStart = if (isUser) 10.dp else 0.dp,
+                    bottomEnd = if (isUser) 0.dp else 10.dp
+                )
+            )
+            .background(
+                when {
+                    deleted -> palette.systemMessageBackground
+                    isUser -> palette.messageBackgroundUser
+                    else -> palette.messageBackground
                 }
             )
-        },
-        style = MaterialTheme.typography.bodyMedium.copy(
-            lineHeight = lineHeight,
-            color = textColor
-        ),
-        onTextLayout = { layoutResult = it }
-    )
-}
-
-/**
- * Data class for text formatting matches
- */
-private data class TextMatch(val start: Int, val end: Int, val type: String)
-
-/**
- * Build formatted text with Markdown and autolink
- */
-private fun buildFormattedText(text: String, defaultColor: androidx.compose.ui.graphics.Color): AnnotatedString {
-    val normalizedText = text
-        .lineSequence()
-        .joinToString("\n") { line ->
-            when {
-                line.trimStart().startsWith("- ") || line.trimStart().startsWith("* ") -> {
-                    val cleaned = line.trimStart().drop(2)
-                    "• $cleaned"
-                }
-                line.trimStart().startsWith("> ") -> {
-                    val cleaned = line.trimStart().drop(2)
-                    "❝ $cleaned"
-                }
-                else -> line
+            .then(if (isMedia) Modifier.padding(bottom = 6.dp) else Modifier.padding(10.dp))
+    ) {
+        if (!isUser && sender != null && (sender.resolved || message.senderMasked)) {
+            Row(
+                modifier = if (isMedia) Modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 8.dp) else Modifier.padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = if (message.senderMasked) t("user.suspendedAccount") else sender.name,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = palette.senderName,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (senderSuspended) SuspendedBadge()
             }
         }
-
-    return buildAnnotatedString {
-        // URL pattern (http, https, www)
-        val urlPattern = Pattern.compile(
-            "(?i)\\b(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+|www\\.[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)",
-            Pattern.CASE_INSENSITIVE
-        )
-        
-        // Markdown patterns
-        val boldPattern = Pattern.compile("\\*\\*(.+?)\\*\\*")
-        val italicPattern = Pattern.compile("\\*(.+?)\\*")
-        val codePattern = Pattern.compile("`(.+?)`")
-        
-        val matches = mutableListOf<TextMatch>()
-        
-        // Find all URLs
-        val urlMatcher = urlPattern.matcher(normalizedText)
-        while (urlMatcher.find()) {
-            matches.add(TextMatch(urlMatcher.start(), urlMatcher.end(), "url"))
-        }
-        
-        // Find Markdown formatting (avoid overlapping with URLs)
-        val boldMatcher = boldPattern.matcher(normalizedText)
-        while (boldMatcher.find()) {
-            val start = boldMatcher.start()
-            val end = boldMatcher.end()
-            // Check if this overlaps with a URL
-            val overlapsUrl = matches.any { it.start < end && it.end > start }
-            if (!overlapsUrl) {
-                matches.add(TextMatch(start, end, "bold"))
+        if (deleted) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(ChatIcons.Delete, contentDescription = null, tint = palette.textMuted, modifier = Modifier.size(18.dp))
+                Text(t("message.deletedNotice"), fontSize = 14.sp, fontStyle = FontStyle.Italic, color = palette.textMuted)
             }
-        }
-        
-        val italicMatcher = italicPattern.matcher(normalizedText)
-        while (italicMatcher.find()) {
-            val start = italicMatcher.start()
-            val end = italicMatcher.end()
-            val overlapsUrl = matches.any { it.start < end && it.end > start }
-            val overlapsBold = matches.any { it.start < end && it.end > start && it.type == "bold" }
-            if (!overlapsUrl && !overlapsBold) {
-                matches.add(TextMatch(start, end, "italic"))
-            }
-        }
-        
-        val codeMatcher = codePattern.matcher(normalizedText)
-        while (codeMatcher.find()) {
-            val start = codeMatcher.start()
-            val end = codeMatcher.end()
-            val overlapsUrl = matches.any { it.start < end && it.end > start }
-            if (!overlapsUrl) {
-                matches.add(TextMatch(start, end, "code"))
-            }
-        }
-        
-        // Sort matches by start position
-        matches.sortBy { it.start }
-        
-        // Build annotated string
-        var currentIndex = 0
-        for (match in matches) {
-            val start = match.start
-            val end = match.end
-            val type = match.type
-            // Add text before match
-            if (start > currentIndex) {
-                append(normalizedText.substring(currentIndex, start))
-            }
-            
-            // Add formatted text
-            when (type) {
-                "url" -> {
-                    val url = normalizedText.substring(start, end)
-                    val fullUrl = if (url.startsWith("www.")) "https://$url" else url
-                    withStyle(
-                        style = SpanStyle(
-                            color = defaultColor.copy(alpha = 0.8f),
-                            textDecoration = TextDecoration.Underline
-                        )
-                    ) {
-                        append(url)
-                    }
-                    addStringAnnotation(
-                        tag = "URL",
-                        annotation = fullUrl,
-                        start = length - (end - start),
-                        end = length
+        } else ModeratedBody(message.moderation ?: Moderation("none")) {
+            Column {
+                if (parentMessage != null) {
+                    QuotedMessage(
+                        parentMessage, isUser, onQuoteClick,
+                        if (isMedia) Modifier.padding(start = 8.dp, end = 8.dp, top = 8.dp) else Modifier
                     )
                 }
-                "bold" -> {
-                    val content = normalizedText.substring(start + 2, end - 2) // Remove ** markers
-                    withStyle(
-                        style = SpanStyle(
-                            fontWeight = FontWeight.Bold
-                        )
-                    ) {
-                        append(content)
-                    }
-                }
-                "italic" -> {
-                    val content = normalizedText.substring(start + 1, end - 1) // Remove * marker
-                    withStyle(
-                        style = SpanStyle(
-                            fontStyle = FontStyle.Italic
-                        )
-                    ) {
-                        append(content)
-                    }
-                }
-                "code" -> {
-                    val content = normalizedText.substring(start + 1, end - 1) // Remove ` markers
-                    withStyle(
-                        style = SpanStyle(
-                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                            background = defaultColor.copy(alpha = 0.2f)
-                        )
-                    ) {
-                        append(content)
-                    }
+                if (isMedia) {
+                    MediaBody(message, isUser, ink, onAttachmentClick, onOpenedFileClick, onRetry)
+                } else {
+                    TextBody(message, isUser, ink)
                 }
             }
-            
-            currentIndex = end
         }
-        
-        // Add remaining text
-        if (currentIndex < normalizedText.length) {
-            append(normalizedText.substring(currentIndex))
+        StatusRow(
+            message = message,
+            isUser = isUser,
+            pendingMediaStatus = pendingMediaStatus,
+            sendFailed = sendFailed,
+            receiptInfo = receiptInfo,
+            onRetry = onRetry,
+            modifier = Modifier.padding(top = 4.dp, start = if (isMedia) 10.dp else 0.dp, end = if (isMedia) 10.dp else 0.dp)
+        )
+    }
+}
+
+@Composable
+private fun TextBody(message: Message, isUser: Boolean, ink: Color) {
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    val undecryptable = OmemoStanzas.placeholderKey(message)
+    if (undecryptable != null) {
+        Row(Modifier.widthIn(max = 260.dp), Arrangement.spacedBy(6.dp), Alignment.CenterVertically) {
+            Icon(ChatIcons.Lock, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(15.dp))
+            Text(t(undecryptable), fontSize = 15.sp, fontStyle = FontStyle.Italic, color = palette.textMuted)
+        }
+        return
+    }
+    val config by ChatStore.config.collectAsState()
+    MessageTranslationBlock(message = message, isUser = isUser, accentColor = palette.primary) { text ->
+        val shown = remember(text, config) { com.ethora.chat.core.util.MessageTextFilter.apply(text, config) }
+        MessageBodyText(shown, ink)
+    }
+    val firstUrl = remember(message.body) { MessageMarkdown.firstUrl(message.body) }
+    if (firstUrl != null) UrlPreviewCard(url = firstUrl, modifier = Modifier.padding(top = 8.dp))
+}
+
+@Composable
+private fun MediaBody(
+    message: Message,
+    isUser: Boolean,
+    ink: Color,
+    onAttachmentClick: (Message, Int) -> Unit,
+    onOpenedFileClick: ((Message) -> Unit)?,
+    onRetry: (() -> Unit)?
+) {
+    val attachments = remember(message) { MessageAttachments.forMessage(message) }
+    val partition = remember(attachments) { MessageAttachments.partition(attachments) }
+    val uploads = rememberUploads(message)
+    SensitiveMediaGate(message = message, isOwn = isUser) {
+        Column(Modifier.testTag(MessageBubbleTestTags.MEDIA_CONTENT), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            // An own upload still shows the picked file; only the echoed message is ciphertext.
+            if (message.isSealed() && message.pending != true && message.sendFailed != true) {
+                SealedAttachments(message, isUser) { onOpenedFileClick?.invoke(it) }
+            } else {
+                if (partition.tiles.isNotEmpty()) {
+                    AlbumGrid(
+                        tiles = partition.tiles,
+                        onTileClick = { onAttachmentClick(message, it) },
+                        uploads = uploads,
+                        onRetry = onRetry
+                    )
+                }
+                partition.rows.forEach { row ->
+                    MediaMessage(
+                        message = message.withAttachment(row.attachment),
+                        isUser = isUser,
+                        onMediaClick = { onAttachmentClick(message, row.index) },
+                        upload = uploads.getOrNull(row.index),
+                        onRetry = onRetry
+                    )
+                }
+            }
+        }
+    }
+    message.caption?.takeIf { it.isNotBlank() }?.let { caption ->
+        // A caption may not widen the bubble past the pictures.
+        MessageBodyText(caption, ink, Modifier.widthIn(max = 284.dp).padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 2.dp))
+    }
+}
+
+/** Edited mark, encryption warning, time and, on own messages, the delivery state. */
+@Composable
+private fun ColumnScope.StatusRow(
+    message: Message,
+    isUser: Boolean,
+    pendingMediaStatus: PendingMediaSendStatus?,
+    sendFailed: Boolean,
+    receiptInfo: ReceiptInfo?,
+    onRetry: (() -> Unit)?,
+    modifier: Modifier
+) {
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    val config by ChatStore.config.collectAsState()
+    val deleted = message.isDeleted == true
+    var alert by remember(message.id) { mutableStateOf<Pair<String, String?>?>(null) }
+    val uploadStopped = pendingMediaStatus == PendingMediaSendStatus.PERMANENTLY_FAILED
+    val showsState = isUser && !deleted && config?.disableSentLogic != true
+    val failed = showsState && (sendFailed || uploadStopped)
+    val pending = showsState && !failed && (message.pending == true || pendingMediaStatus != null)
+    Row(
+        modifier = modifier.align(Alignment.End),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (failed && message.failedReason == Message.FAILED_PEER_SUSPENDED) {
+            StatusText(
+                t("peer.suspended.notDelivered"), palette.danger, FontWeight.SemiBold,
+                Modifier.weight(1f, fill = false).testTag(MessageBubbleTestTags.STATUS_FAILED)
+            )
+        } else if (failed) {
+            val label = t("message.retryAriaLabel")
+            StatusText(
+                t("message.failedRetry"), palette.danger, FontWeight.SemiBold,
+                Modifier
+                    .weight(1f, fill = false)
+                    .testTag(MessageBubbleTestTags.STATUS_FAILED)
+                    .clickable(enabled = onRetry != null, onClickLabel = label) { onRetry?.invoke() }
+            )
+        } else if (pending) {
+            StatusText(t("message.sending"), palette.textMuted, modifier = Modifier.testTag(MessageBubbleTestTags.STATUS_SENDING))
+        }
+        if (message.isEdited == true && !deleted) {
+            Text(
+                t("message.edited"), fontSize = 11.sp, lineHeight = 16.sp, fontStyle = FontStyle.Italic,
+                color = palette.textMuted, modifier = Modifier.padding(end = 2.dp)
+            )
+        }
+        if (message.unencrypted == true && !deleted) {
+            Icon(
+                ChatIcons.LockOff,
+                contentDescription = t("e2ee.notEncrypted"),
+                tint = palette.danger,
+                modifier = Modifier.size(13.dp).clickable { alert = t("e2ee.notEncrypted") to t("e2ee.notEncryptedHint") }
+            )
+        }
+        StatusText(formatTime(message.date), palette.textMuted)
+        if (showsState && !failed && !pending) {
+            val state = receiptInfo?.state ?: ReceiptState.SENT
+            val label = receiptLabel(receiptInfo)
+            Icon(
+                imageVector = if (state == ReceiptState.SENT) ChatIcons.SingleTick else ChatIcons.DoubleTick,
+                contentDescription = label,
+                tint = if (state == ReceiptState.SEEN) palette.primary else palette.textMuted,
+                modifier = Modifier.testTag(MessageBubbleTestTags.STATUS_SENT).clickable { alert = label to null }
+            )
+        }
+    }
+    alert?.let { (title, text) ->
+        AlertDialog(
+            onDismissRequest = { alert = null },
+            title = if (text != null) ({ Text(title) }) else null,
+            text = { Text(text ?: title) },
+            confirmButton = { TextButton(onClick = { alert = null }) { Text(t("action.close")) } }
+        )
+    }
+}
+
+@Composable
+private fun StatusText(text: String, color: Color, weight: FontWeight = FontWeight.Normal, modifier: Modifier = Modifier) {
+    Text(text, modifier, color = color, fontSize = 12.sp, lineHeight = 16.sp, fontWeight = weight)
+}
+
+/** "Read by Ann, Bob" where names are known, else the plain state. */
+@Composable
+private fun receiptLabel(info: ReceiptInfo?): String {
+    val t = rememberChatTranslator()
+    val people by SenderDirectory.people.collectAsState()
+    fun names(ids: Collection<String>) = ids.mapNotNull { people[SenderDirectory.keyOf(it)]?.name }.joinToString(", ")
+    return when (info?.state) {
+        ReceiptState.SEEN -> names(info.seenBy).let { if (it.isEmpty()) t("message.receipt.read") else t("message.receipt.readBy", mapOf("names" to it)) }
+        ReceiptState.DELIVERED -> names(info.receivedBy).let { if (it.isEmpty()) t("message.receipt.delivered") else t("message.receipt.deliveredTo", mapOf("names" to it)) }
+        else -> t("message.receipt.sent")
+    }
+}
+
+/** The picture of a user, or their initials. */
+@Composable
+fun UserAvatar(user: User, modifier: Modifier = Modifier) {
+    val sender = rememberSender(user)
+    androidx.compose.foundation.layout.BoxWithConstraints(modifier) {
+        val size: Dp = minOf(maxWidth, maxHeight).let { if (it.value.isFinite()) it else 40.dp }
+        ChatAvatar(name = sender.name, imageUrl = sender.photo, size = size)
+    }
+}
+
+/** What a quote or a list row says about a message: its caption, body or file name. */
+@Composable
+internal fun messagePreviewText(message: Message): String {
+    val t = rememberChatTranslator()
+    if (message.isDeleted == true) return t("message.deleted")
+    OmemoStanzas.placeholderKey(message)?.let { return t(it) }
+    if (!message.isMedia()) return MessageMarkdown.decodeEntities(message.body)
+    return message.caption?.takeIf { it.isNotBlank() }
+        ?: message.originalName?.takeIf { it.isNotBlank() && !message.isSealed() }
+        ?: if (message.isSealed()) t("media.sealedFile") else message.fileName ?: message.body
+}
+
+@Composable
+private fun QuotedMessage(message: Message, isUser: Boolean, onClick: (() -> Unit)?, modifier: Modifier) {
+    val palette = chatPalette()
+    Row(
+        modifier = modifier
+            .padding(bottom = 8.dp)
+            .height(IntrinsicSize.Min)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (isUser) Color.Black.copy(alpha = 0.12f) else palette.surfaceSecondary)
+            .then(if (onClick != null) Modifier.clickable(onClick = onClick) else Modifier)
+    ) {
+        Box(Modifier.width(4.dp).fillMaxHeight().background(palette.primary))
+        Column(Modifier.padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Text(
+                rememberSender(message.user).name,
+                fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = palette.primary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(bottom = 2.dp)
+            )
+            Text(
+                messagePreviewText(message),
+                fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                color = if (isUser) palette.messageTextUser else palette.messageText
+            )
         }
     }
 }
 
-private fun extractFirstUrl(text: String): String? {
-    val urlPattern = Pattern.compile(
-        "(?i)\\b(https?://[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+|www\\.[\\w\\-._~:/?#\\[\\]@!$&'()*+,;=%]+)",
-        Pattern.CASE_INSENSITIVE
+/**
+ * Reactions and the thread pill, pulled up over the bubble's lower edge. A tap on a chip toggles
+ * my reaction, a long press names who reacted. Read-only when [onToggle] is null.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun ReactionsRow(
+    reactions: Map<String, ReactionMessage>,
+    isUser: Boolean,
+    currentUserLocalPart: String?,
+    onToggle: ((String) -> Unit)?,
+    threadReplyCount: Int,
+    threadUsers: List<User>,
+    onOpenThread: (() -> Unit)?
+) {
+    val palette = chatPalette()
+    val people by SenderDirectory.people.collectAsState()
+    val t = rememberChatTranslator()
+    // Per shortcode: who reacted, in first-seen order.
+    val reactors = remember(reactions, people) {
+        val out = LinkedHashMap<String, MutableList<String>>()
+        reactions.forEach { (id, reaction) ->
+            val name = people[SenderDirectory.keyOf(id)]?.name
+                ?: listOfNotNull(reaction.data["senderFirstName"], reaction.data["senderLastName"])
+                    .filter { it.isNotBlank() }.joinToString(" ").ifBlank { t("user.unknown") }
+            reaction.emoji.forEach { out.getOrPut(it) { mutableListOf() }.add(name) }
+        }
+        out
+    }
+    val mine = currentUserLocalPart?.let { reactions[it]?.emoji?.toSet() }.orEmpty()
+    var namesFor by remember { mutableStateOf<String?>(null) }
+
+    FlowRow(
+        modifier = Modifier
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val lift = 10.dp.roundToPx()
+                layout(placeable.width, (placeable.height - lift).coerceAtLeast(0)) { placeable.place(0, -lift) }
+            }
+            .padding(start = if (isUser) 0.dp else 8.dp, end = if (isUser) 8.dp else 0.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (threadReplyCount > 0) ThreadPill(threadReplyCount, threadUsers) { onOpenThread?.invoke() }
+        reactors.forEach { (shortcode, names) ->
+            val own = shortcode in mine
+            val shape = RoundedCornerShape(14.dp)
+            val description = t(
+                if (own) "reaction.aria.mine" else "reaction.aria.theirs",
+                mapOf("emoji" to ReactionEmojis.glyphFor(shortcode), "count" to names.size)
+            )
+            Box {
+                Row(
+                    modifier = Modifier
+                        .shadow(1.dp, shape)
+                        .background(
+                            if (own) palette.primary.copy(alpha = 0.15f).compositeOver(palette.surface) else palette.surface, shape
+                        )
+                        .border(0.5.dp, if (own) palette.primary else palette.border, shape)
+                        .clip(shape)
+                        .combinedClickable(
+                            onLongClick = { namesFor = shortcode },
+                            onClick = { if (onToggle != null) onToggle(shortcode) else namesFor = shortcode }
+                        )
+                        .padding(horizontal = 8.dp, vertical = 3.dp)
+                        .semantics { contentDescription = description },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(ReactionEmojis.glyphFor(shortcode), fontSize = 16.sp, modifier = Modifier.padding(end = 4.dp))
+                    Text(
+                        names.size.toString(), fontSize = 13.sp, fontWeight = FontWeight.SemiBold,
+                        color = if (own) palette.primary else palette.textSecondary
+                    )
+                }
+                if (namesFor == shortcode) {
+                    Popup(popupPositionProvider = AboveAnchor, onDismissRequest = { namesFor = null }) {
+                        Text(
+                            names.joinToString(", "),
+                            fontSize = 12.sp,
+                            color = palette.surface,
+                            modifier = Modifier
+                                .widthIn(max = 220.dp)
+                                .background(palette.text, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+private object AboveAnchor : PopupPositionProvider {
+    private const val GAP = 8
+
+    override fun calculatePosition(
+        anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize
+    ): IntOffset = IntOffset(
+        (anchorBounds.center.x - popupContentSize.width / 2).coerceIn(0, (windowSize.width - popupContentSize.width).coerceAtLeast(0)),
+        (anchorBounds.top - popupContentSize.height - GAP).let { if (it < 0) anchorBounds.bottom + GAP else it }
     )
-    val matcher = urlPattern.matcher(text)
-    if (!matcher.find()) return null
-    val raw = matcher.group()
-    return if (raw.startsWith("www.")) "https://$raw" else raw
+}
+
+@Composable
+private fun ThreadPill(count: Int, users: List<User>, onClick: () -> Unit) {
+    val palette = chatPalette()
+    val shape = RoundedCornerShape(14.dp)
+    val distinct = users.distinctBy { it.xmppUsername ?: it.id }
+    Row(
+        modifier = Modifier
+            .background(palette.surface, shape)
+            .border(0.5.dp, palette.border, shape)
+            .clip(shape)
+            .clickable(onClick = onClick)
+            .padding(start = 14.dp, end = 10.dp, top = 3.dp, bottom = 3.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (distinct.isNotEmpty()) {
+            Row(horizontalArrangement = Arrangement.spacedBy((-10).dp)) {
+                distinct.take(3).forEach { user ->
+                    val sender = rememberSender(user)
+                    ChatAvatar(sender.name, sender.photo, 24.dp)
+                }
+                if (distinct.size > 3) {
+                    Box(Modifier.size(24.dp).background(palette.surfaceSecondary, CircleShape), Alignment.Center) {
+                        Text("+${distinct.size - 3}", fontSize = 10.sp, color = palette.textSecondary)
+                    }
+                }
+            }
+        }
+        Text(
+            if (count == 1) "1 reply" else "$count replies",
+            fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = palette.primary
+        )
+    }
 }
 
 @Composable
 private fun UrlPreviewCard(
     url: String,
-    isUser: Boolean,
     modifier: Modifier = Modifier
 ) {
     val previews by UrlPreviewStore.previews.collectAsState()
@@ -899,15 +785,15 @@ private fun UrlPreviewCard(
     // disabled". Keep the preview visually prominent so the URL is actually
     // readable against both purple (user) and light-gray (other) backgrounds.
     // Light: soft gray-white. Dark: the scheme's surface, so the dark text reads on it.
-    val previewBg = if (com.ethora.chat.ui.styling.isDarkSurface(MaterialTheme.colorScheme.surface)) {
+    val previewBg = if (isDarkSurface(MaterialTheme.colorScheme.surface)) {
         MaterialTheme.colorScheme.surface
     } else {
-        androidx.compose.ui.graphics.Color(0xFFF4F4F6)
+        Color(0xFFF4F4F6)
     }
     val previewText = MaterialTheme.colorScheme.onSurface
     Surface(
         modifier = modifier.clickable {
-            if (!com.ethora.chat.core.store.ChatLinks.handle(url)) runCatching { uriHandler.openUri(url) }
+            if (!ChatLinks.handle(url)) runCatching { uriHandler.openUri(url) }
         },
         shape = RoundedCornerShape(12.dp),
         color = previewBg
@@ -940,171 +826,8 @@ private fun UrlPreviewCard(
     }
 }
 
-/**
- * Quoted message for replies
- */
-@Composable
-private fun QuotedMessage(
-    message: Message,
-    isUser: Boolean,
-    onClick: (() -> Unit)? = null,
-    modifier: Modifier = Modifier
-) {
-    Surface(
-        modifier = modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .then(if (onClick != null) Modifier.clickable(onClickLabel = "Open thread") { onClick() } else Modifier),
-        color = if (isUser) 
-            MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.1f) 
-        else 
-            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.05f)
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            // Colored vertical bar
-            Surface(
-                modifier = Modifier
-                    .width(3.dp)
-                    .height(24.dp),
-                shape = RoundedCornerShape(1.5.dp),
-                color = if (isUser) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.primary
-            ) {}
-            
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(horizontal = 8.dp)
-            ) {
-                Text(
-                    text = message.user.fullName,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = if (isUser) 
-                        MaterialTheme.colorScheme.onPrimary 
-                    else 
-                        MaterialTheme.colorScheme.primary,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (message.isDeleted == true) "Message deleted" else message.body,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isUser) 
-                        MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.8f) 
-                    else 
-                        MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    maxLines = 1,
-                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-/**
- * Reaction chips under a bubble (web MessageReaction): glyph and count per
- * shortcode. A chip I reacted with is highlighted and a tap toggles it. A long
- * press lists the reactors. Read-only when [onToggle] is null.
- */
-@Composable
-private fun ReactionsRow(
-    reactions: Map<String, com.ethora.chat.core.models.ReactionMessage>,
-    isUser: Boolean,
-    currentUserLocalPart: String?,
-    onToggle: ((String) -> Unit)?,
-    modifier: Modifier = Modifier
-) {
-    // Per shortcode: count and reactor names, in first-seen order.
-    val counts = LinkedHashMap<String, Int>()
-    val reactorNames = LinkedHashMap<String, MutableList<String>>()
-    reactions.forEach { (reactorId, reactionMsg) ->
-        val name = listOfNotNull(
-            reactionMsg.data["senderFirstName"]?.takeIf { it.isNotBlank() },
-            reactionMsg.data["senderLastName"]?.takeIf { it.isNotBlank() }
-        ).joinToString(" ").ifBlank { reactorId }
-        reactionMsg.emoji.forEach { emoji ->
-            counts[emoji] = (counts[emoji] ?: 0) + 1
-            reactorNames.getOrPut(emoji) { mutableListOf() }.add(name)
-        }
-    }
-    val mineSet: Set<String> = currentUserLocalPart
-        ?.let { reactions[it]?.emoji?.toSet() }
-        .orEmpty()
-    var namesFor by remember { mutableStateOf<String?>(null) }
-
-    FlowRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
-    ) {
-        counts.forEach { (emoji, count) ->
-            val mine = emoji in mineSet
-            val chipModifier = Modifier
-                .clip(RoundedCornerShape(12.dp))
-                .background(
-                    if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
-                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.8f)
-                )
-                .border(
-                    1.dp,
-                    if (mine) MaterialTheme.colorScheme.primary.copy(alpha = 0.6f)
-                    else MaterialTheme.colorScheme.outline.copy(alpha = 0.2f),
-                    RoundedCornerShape(12.dp)
-                )
-                .combinedClickable(
-                    enabled = true,
-                    onClickLabel = emoji,
-                    onClick = { onToggle?.invoke(emoji) },
-                    onLongClickLabel = "Who reacted",
-                    onLongClick = { namesFor = emoji }
-                )
-                .padding(horizontal = 8.dp, vertical = 2.dp)
-            Row(
-                modifier = chipModifier,
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    text = com.ethora.chat.core.reactions.ReactionEmojis.glyphFor(emoji),
-                    fontSize = 14.sp
-                )
-                Text(
-                    text = count.toString(),
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.SemiBold,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-
-    namesFor?.let { emoji ->
-        AlertDialog(
-            onDismissRequest = { namesFor = null },
-            title = {
-                Text("${com.ethora.chat.core.reactions.ReactionEmojis.glyphFor(emoji)}  ${counts[emoji] ?: 0}")
-            },
-            text = {
-                Column {
-                    reactorNames[emoji].orEmpty().forEach { name ->
-                        Text(text = name, style = MaterialTheme.typography.bodyMedium)
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { namesFor = null }) { Text("Close") }
-            }
-        )
-    }
-}
-
-private fun formatTime(date: java.util.Date): String {
-    val formatter = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault())
-    return formatter.format(date)
-}
+private fun formatTime(date: Date): String =
+    java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(date)
 
 /**
  * Stable testTag identifiers exposed by [MessageBubble] for UI tests.

@@ -26,6 +26,15 @@ data class UserLoginConfig(
     val user: User?
 )
 
+/** How the session is checked on start (RN `initBeforeLoadAuth`). */
+data class InitBeforeLoadAuthConfig(
+    /** Path (from the API root) or absolute URL that returns the signed-in user. */
+    val myEndpoint: String? = null
+)
+
+/** Which backend route resolves an unknown message sender (RN `userLookupRoute`). */
+enum class UserLookupRoute { AUTO, V1, V2 }
+
 /**
  * Custom login configuration with custom login function
  */

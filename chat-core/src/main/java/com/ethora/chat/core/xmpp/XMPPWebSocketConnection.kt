@@ -58,9 +58,9 @@ class XMPPWebSocketConnection(
     private var delegate: XMPPClientDelegate? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     
-    private var disconnectRequested: Boolean = false
+    @Volatile private var disconnectRequested: Boolean = false
     
-    private var authState: AuthState = AuthState.NOT_STARTED
+    @Volatile private var authState: AuthState = AuthState.NOT_STARTED
     private var useLegacyStreamOpen: Boolean = false
     
     enum class AuthState {
@@ -89,6 +89,39 @@ class XMPPWebSocketConnection(
      */
     var credentialsProvider: (suspend () -> Pair<String, String>?)? = null
 
+    /** Called when a rejected password could not be replaced by a working one. */
+    var onAuthRecoveryExhausted: (() -> Unit)? = null
+
+    /** The password was rejected, and nobody could be asked for a new one: try again later. */
+    var onAuthRecoveryUnavailable: (() -> Unit)? = null
+
+    /** Time of the last frame from the server; proves the stream is alive. */
+    @Volatile var lastInboundNanos: Long = 0L
+        private set
+
+    /** MUC history the server may replay on a join (`<history maxstanzas>`). */
+    var joinHistoryStanzas: Int = 0
+
+    /** Frames are handled one at a time and in arrival order, as RN does. */
+    private val inbound = kotlinx.coroutines.channels.Channel<Pair<WebSocket, String>>(
+        kotlinx.coroutines.channels.Channel.UNLIMITED
+    )
+
+    init {
+        scope.launch {
+            for ((socket, text) in inbound) {
+                if (!isStaleSocket(socket)) handleIncomingStanza(text)
+            }
+        }
+    }
+
+    private fun onFrame(socket: WebSocket, text: String) {
+        lastInboundNanos = System.nanoTime()
+        // An IQ reply that a handler is waiting for must not queue behind that handler.
+        if (isAuthenticated && completeOmemoIq(text)) return
+        inbound.trySend(socket to text)
+    }
+
     private var saslRecoveryAttempts = 0
     private val maxSaslRecoveryAttempts = 3
 
@@ -102,8 +135,8 @@ class XMPPWebSocketConnection(
     }
     
     // MAM query collectors
-    private val mamCollectors = mutableMapOf<String, (XMPPStanza) -> Unit>()
-    private val mamQueryComplete = mutableSetOf<String>()
+    private val mamCollectors = ConcurrentHashMap<String, (XMPPStanza) -> Unit>()
+    private val mamQueryComplete: MutableSet<String> = ConcurrentHashMap.newKeySet()
     
     fun registerMAMCollector(queryId: String, collector: (XMPPStanza) -> Unit) {
         mamCollectors[queryId] = collector
@@ -134,6 +167,9 @@ class XMPPWebSocketConnection(
         "$prefix:${System.currentTimeMillis()}"
 
     internal companion object {
+        /** How long a text waits for the room to load before it is marked as failed. */
+        private const val ROOM_KNOWN_WAIT_MS = 8_000L
+
         /** How long an OMEMO PEP request may wait for its IQ reply. */
         const val OMEMO_IQ_TIMEOUT_MS = 15_000L
 
@@ -155,8 +191,8 @@ class XMPPWebSocketConnection(
 
     /**
      * Fetches the private-store chatjson blob. Returns the `value` attribute
-     * (JSON string) or null when the store is empty / the request errored or
-     * timed out (10 s, matches web).
+     * (JSON string), "" when the store is empty, or null when the request
+     * errored or timed out (10 s, matches web).
      */
     suspend fun getChatsPrivateStore(): String? {
         if (!isAuthenticated) return null
@@ -169,7 +205,8 @@ class XMPPWebSocketConnection(
             }
             val xml = stanza.xml ?: ""
             val value = parseChatjsonValue(xml)
-            if (!deferred.isCompleted) deferred.complete(value)
+            // An empty store is an answer ("" below), unlike a failure or a timeout (null).
+            if (!deferred.isCompleted) deferred.complete(value.orEmpty())
         }
         val stanza = "<iq type=\"get\" id=\"$id\">" +
             "<query xmlns=\"jabber:iq:private\">" +
@@ -232,6 +269,11 @@ class XMPPWebSocketConnection(
             
             webSocket = client.newWebSocket(request, object : WebSocketListener() {
                 override fun onOpen(webSocket: WebSocket, response: Response) {
+                    if (disconnectRequested) {
+                        // Closed while the handshake was running: never authenticate this socket.
+                        webSocket.cancel()
+                        return
+                    }
                     Log.d(TAG, "✅ WebSocket opened")
                     com.ethora.chat.core.store.LogStore.success(
                         TAG,
@@ -253,9 +295,7 @@ class XMPPWebSocketConnection(
                         category = "xmpp-frame",
                         rawMessage = text
                     )
-                    scope.launch {
-                        handleIncomingStanza(text)
-                    }
+                    onFrame(webSocket, text)
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
@@ -268,9 +308,7 @@ class XMPPWebSocketConnection(
                         category = "xmpp-frame",
                         rawMessage = text
                     )
-                    scope.launch {
-                        handleIncomingStanza(text)
-                    }
+                    onFrame(webSocket, text)
                 }
 
                 override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -471,9 +509,7 @@ class XMPPWebSocketConnection(
                             )
                             scope.launch { recoverFromSaslFailure() }
                         } else {
-                            clientWrapper?.let { client ->
-                                delegate?.onStatusChanged(client, ConnectionStatus.ERROR)
-                            }
+                            reportAuthRecoveryExhausted()
                         }
                     }
                 }
@@ -723,7 +759,8 @@ class XMPPWebSocketConnection(
             }
             
             // Handle room-config stanzas (room creation)
-            if (xml.contains("<room-config") || xml.contains("room-config")) {
+            // Matched on the stanza itself: a chat message that merely mentions it is a message.
+            if (xml.trimStart().startsWith("<room-config")) {
                 parseAndHandleRoomCreation(xml)
                 return // Handled
             }
@@ -1090,6 +1127,7 @@ class XMPPWebSocketConnection(
             val originalName = extractAttribute(dataXml, "originalName")
             val size = extractAttribute(dataXml, "size")
             val waveForm = extractAttribute(dataXml, "waveForm")
+            val duration = extractAttribute(dataXml, "duration")?.takeIf { it.isNotBlank() }
             val caption = extractAttribute(dataXml, "caption")?.takeIf { it.isNotBlank() }
             val attachments = MessageAttachments.parse(extractAttribute(dataXml, "attachments")).takeIf { it.isNotEmpty() }
             // E2EE: a message in an encrypted room that did not arrive inside an OMEMO payload
@@ -1154,6 +1192,7 @@ class XMPPWebSocketConnection(
                 originalName = originalName,
                 size = size,
                 waveForm = waveForm,
+                duration = duration,
                 caption = caption,
                 attachments = attachments,
                 archiveId = archiveId?.takeIf { it.isNotBlank() },
@@ -1197,8 +1236,11 @@ class XMPPWebSocketConnection(
             // XEP-0184: acknowledge live messages from other users so their tick flips to
             // delivered (web onRealtimeMessage). Own echoes and system broadcasts are not acked.
             if (isSystemMessage != "true" && !isOwnSender(username, senderJID)) {
-                sendReceivedReceiptStanza(effectiveMessageId, roomJid)
+                if (com.ethora.chat.core.store.ChatStore.getConfig()?.disableReadReceipts != true) {
+                    sendReceivedReceiptStanza(effectiveMessageId, roomJid)
+                }
             }
+            com.ethora.chat.core.notifications.InAppNotifications.onLiveMessage(message, roomJid, isOwnSender(username, senderJID))
 
             Log.d(TAG, "📨 Parsed real-time message: ID=$effectiveMessageId, stanzaId=$messageId, archiveId=$archiveId, From=$from, Body=${body.take(50)}, isMedia=$hasMedia, wasPending=$wasPending")
         } catch (e: Exception) {
@@ -1682,7 +1724,13 @@ class XMPPWebSocketConnection(
         // E2EE seam (flag-gated): in an e2ee room the body goes inside OMEMO and <data>
         // stays in the clear for the push pipeline. If encryption fails the message
         // goes out in clear rather than not at all, as on web.
-        encryptOutgoingText(fixedRoomJid, messageId, body, dataElement)?.let { message = it }
+        // The exception is an unknown member list: then nothing is sent and the bubble shows failed.
+        try {
+            encryptOutgoingText(fixedRoomJid, messageId, body, dataElement)?.let { message = it }
+        } catch (e: UnknownRecipientsException) {
+            Log.e(TAG, "OMEMO: not sending to $fixedRoomJid - ${e.message}")
+            return null
+        }
         com.ethora.chat.core.store.LogStore.info(TAG, "Executing sendMessage() to $fixedRoomJid")
         // Surface OkHttp queue rejection (the silent-drop root cause behind
         // "spam 15 messages, 2 don't go"). Three attempts with tiny exp.
@@ -1758,8 +1806,17 @@ class XMPPWebSocketConnection(
         )
     }
     
+    private class UnknownRecipientsException(message: String) : Exception(message)
+
     /** Encrypted stanza for an outgoing text in an e2ee room, or null to send the plain one. */
     private suspend fun encryptOutgoingText(roomJid: String, id: String, body: String, dataXml: String): String? {
+        // The room list may still be on its way (single-room mode opens on a placeholder).
+        kotlinx.coroutines.withTimeoutOrNull(ROOM_KNOWN_WAIT_MS) {
+            while (!E2eeRuntime.mayDecideForText(roomJid)) kotlinx.coroutines.delay(200)
+        }
+        if (!E2eeRuntime.mayDecideForText(roomJid)) {
+            throw UnknownRecipientsException("the room is not loaded, it may be encrypted")
+        }
         if (!E2eeRuntime.isE2eeRoom(roomJid)) return null
         val cleartext = try {
             XmlParser.parseFragments(dataXml)
@@ -1771,6 +1828,7 @@ class XMPPWebSocketConnection(
         )) {
             is E2eeRuntime.Outcome.Encrypted -> outcome.stanza.toXml()
             is E2eeRuntime.Outcome.Failed -> {
+                if (outcome.mustNotSend) throw UnknownRecipientsException(outcome.reason)
                 Log.w(TAG, "OMEMO: sending to $roomJid in clear - ${outcome.reason}")
                 null
             }
@@ -1950,14 +2008,14 @@ class XMPPWebSocketConnection(
      * Edit message
      * Matches web: editMessage.xmpp.ts
      */
-    suspend fun editMessage(roomJid: String, messageId: String, newText: String) {
+    suspend fun editMessage(roomJid: String, messageId: String, newText: String, wasUnencrypted: Boolean = false) {
         if (!isAuthenticated) {
             Log.e(TAG, "Cannot edit message: not authenticated")
             return
         }
         // An edit is a plain <replace>, so it would put the new text in clear next to an
-        // encrypted original. Edits are blocked in e2ee rooms until they are encrypted too.
-        if (E2eeRuntime.isE2eeRoom(roomJid)) {
+        // encrypted original. Only a message that went out in clear can be edited there.
+        if (!wasUnencrypted && E2eeRuntime.isE2eeRoom(roomJid)) {
             Log.w(TAG, "Edit blocked: messages in end-to-end encrypted rooms cannot be edited yet")
             return
         }
@@ -2546,9 +2604,8 @@ class XMPPWebSocketConnection(
             ?: resolveBareJid(username)
             ?: ""
         
-        val presence = """<presence from="$fromJid" to="$fixedRoomJid/$localPart" id="presenceInRoom"><x xmlns="http://jabber.org/protocol/muc"/></presence>"""
-        sendRaw(presence)
-        return true
+        val presence = """<presence from="$fromJid" to="$fixedRoomJid/$localPart" id="presenceInRoom"><x xmlns="http://jabber.org/protocol/muc"><history maxstanzas="${joinHistoryStanzas.coerceAtLeast(0)}"/></x></presence>"""
+        return sendRaw(presence)
     }
     
     /**
@@ -2667,12 +2724,17 @@ class XMPPWebSocketConnection(
         val provider = credentialsProvider ?: return
         val fresh = try {
             provider()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: Exception) {
-            Log.e(TAG, "Credential refresh failed", e)
-            null
+            // Not a refusal: the session may be fine once the API answers again.
+            Log.w(TAG, "Credential refresh could not be done: ${e.message}")
+            if (!disconnectRequested) onAuthRecoveryUnavailable?.invoke() ?: reportAuthRecoveryExhausted()
+            return
         }
-        if (fresh == null || fresh.first.isBlank() || fresh.second.isBlank()) {
-            clientWrapper?.let { client -> delegate?.onStatusChanged(client, ConnectionStatus.ERROR) }
+        if (disconnectRequested) return
+        if (fresh == null || SessionLoss.recoveryFailed(password, fresh.second) || fresh.first.isBlank()) {
+            reportAuthRecoveryExhausted()
             return
         }
         username = fresh.first
@@ -2688,6 +2750,12 @@ class XMPPWebSocketConnection(
         } catch (_: Throwable) {
         }
         connect()
+    }
+
+    private fun reportAuthRecoveryExhausted() {
+        val handler = onAuthRecoveryExhausted
+        if (handler != null) handler()
+        else clientWrapper?.let { client -> delegate?.onStatusChanged(client, ConnectionStatus.ERROR) }
     }
 
     fun disconnect() {

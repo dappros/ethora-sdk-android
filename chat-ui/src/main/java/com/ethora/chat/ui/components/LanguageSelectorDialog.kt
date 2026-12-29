@@ -1,27 +1,22 @@
 package com.ethora.chat.ui.components
 
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Language
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -31,15 +26,20 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.ethora.chat.core.config.TranslateMode
-import com.ethora.chat.core.i18n.LANGUAGE_OPTIONS
 import com.ethora.chat.core.i18n.canonicalLocale
 import com.ethora.chat.core.i18n.canReaderChooseTranslateMode
 import com.ethora.chat.core.i18n.resolveTranslateMode
 import com.ethora.chat.core.store.ChatStore
 import com.ethora.chat.core.store.ReaderLanguageStore
 import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import com.ethora.chat.ui.styling.chatPalette
 
 /**
  * Globe button in the chat header that opens [LanguageSelectorDialog]. Shown when translation
@@ -85,73 +85,76 @@ fun LanguageSelectorDialog(onDismiss: () -> Unit) {
     val showLanguageList = translates?.showLanguageList != false && choices.isNotEmpty()
     val selected = chatLanguage?.let { canonicalLocale(it) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(t("language.select")) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (translatesEnabled) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(t("translation.enableToggleLabel"), style = MaterialTheme.typography.bodyMedium)
-                        Switch(
-                            checked = sendEnabled,
-                            onCheckedChange = { ReaderLanguageStore.setTranslateSendEnabled(it) }
-                        )
-                    }
+    val palette = chatPalette()
+
+    Dialog(onDismissRequest = onDismiss) {
+        ChatDialogCard(maxWidth = 420.dp, radius = 20.dp) {
+            Text(t("language.select"), color = palette.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            if (translatesEnabled) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        t("translation.enableToggleDisclaimer"),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                        t("translation.enableToggleLabel"),
+                        color = palette.text,
+                        fontSize = 16.sp,
+                        modifier = Modifier.weight(1f).padding(end = 12.dp)
                     )
-                    if (canChooseMode) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            FilterChip(
-                                selected = effectiveMode == TranslateMode.AUTO,
-                                onClick = { ReaderLanguageStore.setTranslateMode(TranslateMode.AUTO) },
-                                label = { Text(t("translation.modeAuto")) }
-                            )
-                            FilterChip(
-                                selected = effectiveMode == TranslateMode.MANUAL,
-                                onClick = { ReaderLanguageStore.setTranslateMode(TranslateMode.MANUAL) },
-                                label = { Text(t("translation.modeManual")) }
-                            )
-                        }
-                    }
-                    if (showLanguageList) {
-                        HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp))
-                    }
+                    Switch(
+                        checked = sendEnabled,
+                        onCheckedChange = { ReaderLanguageStore.setTranslateSendEnabled(it) },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = Color.White,
+                            checkedTrackColor = palette.primary,
+                            uncheckedThumbColor = Color.White,
+                            uncheckedTrackColor = palette.textMuted,
+                            uncheckedBorderColor = Color.Transparent
+                        )
+                    )
                 }
-                if (showLanguageList) {
-                    choices.forEach { option ->
+                Text(
+                    t("translation.enableToggleDisclaimer"),
+                    color = palette.textSecondary,
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+                if (canChooseMode) {
+                    SegmentedControl(
+                        options = listOf(
+                            TranslateMode.AUTO to t("translation.modeAuto"),
+                            TranslateMode.MANUAL to t("translation.modeManual")
+                        ),
+                        selected = effectiveMode,
+                        onSelect = ReaderLanguageStore::setTranslateMode,
+                        modifier = Modifier.padding(top = 16.dp)
+                    )
+                }
+            }
+            if (showLanguageList) {
+                Column(
+                    Modifier.padding(top = 12.dp).heightIn(max = 260.dp).verticalScroll(rememberScrollState())
+                ) {
+                    choices.forEachIndexed { index, option ->
                         val isSelected = com.ethora.chat.core.i18n.isLanguageSelected(option.id, selected, choices)
+                        if (index > 0) HorizontalDivider(thickness = 0.5.dp, color = palette.divider)
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .selectable(
-                                    selected = isSelected,
-                                    role = Role.RadioButton,
-                                    onClick = { ReaderLanguageStore.setChatLanguage(option.id) }
-                                ),
+                                .selectable(selected = isSelected, role = Role.RadioButton) {
+                                    ReaderLanguageStore.setChatLanguage(option.id)
+                                    onDismiss()
+                                }
+                                .padding(vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            RadioButton(selected = isSelected, onClick = null)
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(option.name, style = MaterialTheme.typography.bodyMedium)
+                            Text(option.name, color = palette.text, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                            if (isSelected) Icon(ChatIcons.SingleTick, null, Modifier.size(18.dp), tint = palette.primary)
                         }
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text(t("action.close")) }
         }
-    )
+    }
 }

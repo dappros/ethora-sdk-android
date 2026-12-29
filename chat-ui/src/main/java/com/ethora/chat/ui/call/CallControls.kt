@@ -5,117 +5,124 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bluetooth
-import androidx.compose.material.icons.filled.CallEnd
-import androidx.compose.material.icons.filled.Cameraswitch
-import androidx.compose.material.icons.filled.CloseFullscreen
-import androidx.compose.material.icons.filled.Headset
-import androidx.compose.material.icons.filled.Mic
-import androidx.compose.material.icons.filled.MicOff
-import androidx.compose.material.icons.filled.PhoneInTalk
-import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material.icons.filled.VideocamOff
-import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.ethora.chat.core.call.AudioRoute
+import com.ethora.chat.core.config.VideoCallIcons
+import com.ethora.chat.ui.i18n.ChatTranslator
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import java.util.Locale
+import kotlinx.coroutines.delay
 
-internal fun routeIcon(route: AudioRoute): ImageVector = when (route) {
-    AudioRoute.SPEAKER -> Icons.Filled.VolumeUp
-    AudioRoute.EARPIECE -> Icons.Filled.PhoneInTalk
-    AudioRoute.BLUETOOTH -> Icons.Filled.Bluetooth
-    AudioRoute.WIRED -> Icons.Filled.Headset
+internal val CallDanger = Color(0xFFE53935)
+internal val CallAccept = Color(0xFF10B981)
+internal val CallCanvas = Color(0xFF0B1220)
+internal val CallTextMuted = Color(0xFF9AA4B2)
+internal val CallControlIdle = Color.White.copy(alpha = 0.16f)
+
+/** `mm:ss`, or `h:mm:ss` from an hour on. */
+internal fun formatCallDuration(totalSeconds: Long): String {
+    val safe = totalSeconds.coerceAtLeast(0L)
+    val hours = safe / 3600
+    val minutes = (safe % 3600) / 60
+    val seconds = safe % 60
+    return if (hours > 0) "%d:%02d:%02d".format(Locale.ROOT, hours, minutes, seconds)
+    else "%02d:%02d".format(Locale.ROOT, minutes, seconds)
 }
 
-internal fun routeLabel(route: AudioRoute): String = when (route) {
-    AudioRoute.SPEAKER -> "Speaker"
-    AudioRoute.EARPIECE -> "Phone"
-    AudioRoute.BLUETOOTH -> "Bluetooth"
-    AudioRoute.WIRED -> "Headphones"
-}
-
-/** Mic, camera, flip, audio route and hang up. Shared by the LiveKit and the p2p screens. */
+/** Seconds since both sides were in the call; null until then. */
 @Composable
-internal fun CallControlBar(
-    modifier: Modifier,
-    isVideo: Boolean,
-    micOn: Boolean,
-    cameraOn: Boolean,
-    route: AudioRoute?,
-    showRouteButton: Boolean,
-    onToggleMic: () -> Unit,
-    onToggleCamera: () -> Unit,
-    onFlipCamera: () -> Unit,
-    onToggleRoute: () -> Unit,
-    onHangup: () -> Unit
-) {
+internal fun rememberCallElapsed(anchorAt: Long?): Long? {
+    val now by produceState(System.currentTimeMillis(), anchorAt) {
+        while (anchorAt != null) {
+            value = System.currentTimeMillis()
+            delay(1_000L - (value - anchorAt).mod(1_000L) + 5L)
+        }
+    }
+    return anchorAt?.let { ((now - it) / 1000).coerceAtLeast(0L) }
+}
+
+/** What the call is doing right now: reconnecting, the running time, connecting, waiting. */
+internal fun callStatusText(t: ChatTranslator, media: CallMediaSnapshot, isGroup: Boolean, elapsed: Long?): String = when {
+    media.reconnecting -> t("call.status.reconnecting")
+    elapsed != null && (!isGroup || media.remoteJoined) -> formatCallDuration(elapsed)
+    !media.connected -> t("call.status.connecting")
+    !media.remoteJoined -> t(if (isGroup) "call.status.waitingForOthers" else "call.status.waitingForPeer")
+    else -> t("call.status.inCall")
+}
+
+/** Mic, camera, flip, speaker and hang up. Shared by the 1:1 and the group screens. */
+@Composable
+internal fun CallControlBar(isVideo: Boolean, icons: VideoCallIcons?, onHangup: () -> Unit) {
+    val t = rememberChatTranslator()
+    val media by CallMedia.snapshot.collectAsState()
+    val route by CallAudioRoute.selected.collectAsState()
+    val router by CallAudioRoute.router.collectAsState()
+    val speakerOn = route == AudioRoute.SPEAKER
     Row(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(16.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .navigationBarsPadding()
+            .padding(start = 16.dp, end = 16.dp, top = 20.dp, bottom = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically
     ) {
         ControlCircle(
-            icon = if (micOn) Icons.Filled.Mic else Icons.Filled.MicOff,
-            description = if (micOn) "Mute microphone" else "Unmute microphone",
-            background = Color(0x33FFFFFF),
-            onClick = onToggleMic
+            icon = if (media.micOn) ChatIcons.CallMicOn else ChatIcons.CallMicOff,
+            description = t(if (media.micOn) "call.action.muteMic" else "call.action.unmuteMic"),
+            background = if (media.micOn) CallControlIdle else CallDanger,
+            onClick = CallMedia::toggleMic,
+            custom = if (media.micOn) icons?.micOn else icons?.micOff
         )
         if (isVideo) {
             ControlCircle(
-                icon = if (cameraOn) Icons.Filled.Videocam else Icons.Filled.VideocamOff,
-                description = if (cameraOn) "Turn camera off" else "Turn camera on",
-                background = Color(0x33FFFFFF),
-                onClick = onToggleCamera
+                icon = if (media.cameraOn) ChatIcons.CallCameraOn else ChatIcons.CallCameraOff,
+                description = t(if (media.cameraOn) "call.action.stopCamera" else "call.action.startCamera"),
+                background = if (media.cameraOn) CallControlIdle else CallDanger,
+                onClick = CallMedia::toggleCamera,
+                custom = if (media.cameraOn) icons?.cameraOn else icons?.cameraOff
             )
-            if (cameraOn) {
+            if (media.cameraOn) {
                 ControlCircle(
-                    icon = Icons.Filled.Cameraswitch,
-                    description = "Flip camera",
-                    background = Color(0x33FFFFFF),
-                    onClick = onFlipCamera
+                    icon = ChatIcons.CallSwitchCamera,
+                    description = t("call.action.switchCamera"),
+                    background = CallControlIdle,
+                    onClick = CallMedia::flipCamera
                 )
             }
         }
-        if (route != null && showRouteButton) {
-            ControlCircle(
-                icon = routeIcon(route),
-                description = "Audio output: ${routeLabel(route)}",
-                background = Color(0x33FFFFFF),
-                onClick = onToggleRoute
-            )
-        }
         ControlCircle(
-            icon = Icons.Filled.CallEnd,
-            description = "End call",
-            background = Color(0xFFE53935),
-            onClick = onHangup
+            icon = if (speakerOn) ChatIcons.CallSpeaker else ChatIcons.CallSpeakerOff,
+            description = t(if (speakerOn) "call.action.speakerOff" else "call.action.speakerOn"),
+            background = CallControlIdle,
+            onClick = { router?.toggle() }
+        )
+        ControlCircle(
+            icon = ChatIcons.CallHangUp,
+            description = t("call.action.hangUp"),
+            background = CallDanger,
+            onClick = onHangup,
+            custom = icons?.hangup
         )
     }
-}
-
-/** Collapses the call screen to a strip; the call goes on. */
-@Composable
-internal fun MinimizeButton(modifier: Modifier, onClick: () -> Unit) {
-    ControlCircle(
-        icon = Icons.Filled.CloseFullscreen,
-        description = "Minimise call",
-        background = Color(0x33FFFFFF),
-        onClick = onClick,
-        size = 40,
-        modifier = modifier
-    )
 }
 
 @Composable
@@ -125,33 +132,20 @@ internal fun ControlCircle(
     background: Color,
     onClick: () -> Unit,
     size: Int = 56,
-    modifier: Modifier = Modifier
+    iconSize: Int = 24,
+    modifier: Modifier = Modifier,
+    custom: (@Composable () -> Unit)? = null
 ) {
     Box(
         modifier = modifier
             .size(size.dp)
             .clip(CircleShape)
             .background(background)
-            .clickable(onClick = onClick),
+            .clickable(role = Role.Button, onClick = onClick)
+            .semantics { contentDescription = description },
         contentAlignment = Alignment.Center
     ) {
-        Icon(imageVector = icon, contentDescription = description, tint = Color.White)
-    }
-}
-
-@Composable
-internal fun CallAvatar(name: String, size: androidx.compose.ui.unit.Dp) {
-    Box(
-        modifier = Modifier
-            .size(size)
-            .clip(CircleShape)
-            .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = name.trim().firstOrNull()?.uppercase() ?: "?",
-            color = Color.White,
-            fontSize = (size.value / 2.4f).sp
-        )
+        if (custom != null) custom()
+        else Icon(imageVector = icon, contentDescription = null, tint = Color.White, modifier = Modifier.size(iconSize.dp))
     }
 }

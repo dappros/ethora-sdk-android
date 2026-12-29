@@ -102,4 +102,15 @@ class ThreadSupportTest {
         assertEquals(1700000000000009L, ThreadSupport.numericKey(own))
         assertNull(ThreadSupport.numericKey(msg("send-text-message:uuid")))
     }
+
+    @Test
+    fun deletedMessagesLeaveTheChatAndTheThread() {
+        val parent = msg("p", archiveId = "17")
+        val reply = msg("r", isReply = true, mainMessage = ThreadSupport.createMainMessageForThread(parent))
+
+        assertTrue(ThreadSupport.isMainListMessage(parent))
+        assertFalse(ThreadSupport.isMainListMessage(parent.copy(isDeleted = true)))
+        assertTrue(ThreadSupport.isThreadReplyOf(reply, "17"))
+        assertFalse(ThreadSupport.isThreadReplyOf(reply.copy(isDeleted = true), "17"))
+    }
 }

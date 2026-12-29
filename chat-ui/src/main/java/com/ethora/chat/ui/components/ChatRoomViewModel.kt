@@ -193,6 +193,8 @@ class ChatRoomViewModel(
                     // that arrived while the app was closed are merged in. Fixes "latest messages disappear
                     // after reload" where the cached view is shown but server has newer messages.
                     refreshNewestMessages()
+                    // Everything between the stored messages and that newest page.
+                    com.ethora.chat.core.store.IncrementalHistoryLoader.updateMessagesTillLast(xmppClient)
                     return@launch
                 }
                 // No persistence - wait for global loader or load from XMPP
@@ -287,23 +289,7 @@ class ChatRoomViewModel(
         }
     }
 
-    /**
-     * The `mainMessage` JSON a reply carries (web createMainMessageForThread), built
-     * from the parent when it is loaded, else from its id alone. Null when not a reply.
-     */
-    private fun replyMainMessage(parentId: String?): String? {
-        if (parentId == null) return null
-        val parent = MessageStore.getMessagesForRoom(room.jid)
-            .firstOrNull { ThreadSupport.threadKey(it) == parentId || it.id == parentId }
-            ?: Message(
-                id = parentId,
-                user = com.ethora.chat.core.models.User(id = ""),
-                date = java.util.Date(),
-                body = "",
-                roomJid = room.jid
-            )
-        return ThreadSupport.createMainMessageForThread(parent)
-    }
+    private fun replyMainMessage(parentId: String?): String? = replyMainMessage(room.jid, parentId)
 
     /**
      * Send message
@@ -375,7 +361,7 @@ class ChatRoomViewModel(
                 mainMessage = mainMessage,
                 showInChannel = if (finalParentMessageId != null) alsoSendToRoom.toString() else null
             )
-            MessageStore.addMessage(room.jid, optimisticMessage)
+            if (showsSendState()) MessageStore.addMessage(room.jid, optimisticMessage)
             android.util.Log.d("ChatRoomViewModel", "Created optimistic message before send, ID: $messageId")
 
             val sentMessageId = xmppClient?.sendMessage(
@@ -803,7 +789,10 @@ class ChatRoomViewModel(
     fun sendMediaBatch(
         files: List<Pair<File, String>>,
         caption: String? = null,
-        replyToMessageId: String? = null
+        replyToMessageId: String? = null,
+        voice: VoiceClip? = null,
+        /** For a thread reply: false keeps it out of the chat itself. */
+        showInChannel: Boolean = true
     ) {
         viewModelScope.launch {
             try {
@@ -917,15 +906,18 @@ class ChatRoomViewModel(
                     mimetype = firstMime,
                     originalName = firstFile.name,
                     size = firstFile.length().toString(),
+                    duration = voice?.durationSeconds?.toString(),
+                    waveForm = voice?.waveForm,
                     // Separate mode: the caption shows as its own text bubble, not on the media.
                     caption = trimmedCaption.takeIf {
-                        ChatStore.getConfig()?.attachments?.captionMode == com.ethora.chat.core.config.AttachmentsConfig.CAPTION_INLINE
+                        ChatStore.getConfig()?.attachments?.captionMode != com.ethora.chat.core.config.AttachmentsConfig.CAPTION_SEPARATE
                     },
                     attachments = if (optimisticAttachments.size > 1) optimisticAttachments else null,
                     isReply = replyToMessageId != null,
+                    showInChannel = if (replyToMessageId != null) showInChannel.toString() else null,
                     mainMessage = replyMainMessage(replyToMessageId)
                 )
-                MessageStore.addMessage(room.jid, optimisticMessage)
+                if (showsSendState()) MessageStore.addMessage(room.jid, optimisticMessage)
                 android.util.Log.d("ChatRoomViewModel", "Created optimistic media message with pending=true, ID: $messageId (${prepared.size} files)")
                 schedulePendingFallback(messageId)
 
@@ -940,11 +932,15 @@ class ChatRoomViewModel(
                         caption = trimmedCaption,
                         replyToMessageId = replyToMessageId,
                         captionMessageId = null,
+                        threadOnly = replyToMessageId != null && !showInChannel,
+                        e2ee = E2eeRuntime.knownE2ee(room.jid),
                         files = prepared.map { (file, mime) ->
                             PendingMediaFile(
                                 localFilePath = file.absolutePath,
                                 fileName = file.name,
-                                mimeType = mime
+                                mimeType = mime,
+                                duration = voice?.durationSeconds?.toString(),
+                                waveForm = voice?.waveForm
                             )
                         }
                     )
@@ -962,6 +958,11 @@ class ChatRoomViewModel(
                 )
             }
         }
+    }
+
+    /** Sends a voice message recorded in the composer, with its length and waveform. */
+    fun sendVoice(clip: VoiceClip, replyToMessageId: String? = null, showInChannel: Boolean = true) {
+        sendMediaBatch(listOf(clip.file to VoiceClip.MIME_TYPE), null, replyToMessageId, clip, showInChannel)
     }
 
     /** Single-file send. Kept for existing callers; the caption now rides on the media message. */
@@ -989,369 +990,14 @@ class ChatRoomViewModel(
     }
 
     fun processPendingMediaQueue() {
-        viewModelScope.launch {
-            processDuePendingMediaItems()
-        }
+        PendingMediaSender.process(xmppClient ?: return)
     }
 
-    private suspend fun processDuePendingMediaItems() {
-        val currentUser = UserStore.currentUser.value ?: return
-        val token = UserStore.token.value ?: currentUser.token ?: return
-        val client = xmppClient ?: return
-        val dueItems = PendingMediaSendQueue.dueItems()
-            .filter { it.roomJid == room.jid }
-
-        dueItems.forEach { item ->
-            if (!mediaQueueInFlight.add(item.id)) return@forEach
-            try {
-                var working = PendingMediaSendQueue.update(item.id) {
-                    it.copy(status = PendingMediaSendStatus.UPLOADING)
-                } ?: return@forEach
-
-                // Upload every file that has no payload yet. Each finished upload is saved
-                // at once, so a retry after a later failure never uploads a file twice.
-                val files = working.effectiveFiles.toMutableList()
-                for (index in files.indices) {
-                    if (files[index].uploaded != null) continue
-                    val file = File(files[index].localFilePath)
-                    if (!file.exists() || !file.canRead()) {
-                        markPendingMediaFailed(
-                            working,
-                            IllegalStateException("Queued file is missing or unreadable")
-                        )
-                        return@forEach
-                    }
-
-                    // In an encrypted room each file is sealed before it leaves the device: the
-                    // server gets opaque bytes under a random name, the key goes in the stanza body.
-                    val sealRoom = E2eeRuntime.isE2eeRoom(working.roomJid)
-                    var sealedKey: String? = null
-                    val uploadResult = try { withContext(Dispatchers.IO) {
-                        if (sealRoom) {
-                            val sealed = try {
-                                SealedUpload.seal(
-                                    source = file,
-                                    mimetype = files[index].mimeType,
-                                    originalName = files[index].fileName,
-                                    outDir = File(appCacheDir(), "sealed")
-                                )
-                            } catch (e: Exception) {
-                                android.util.Log.e("ChatRoomViewModel", "Sealing the attachment failed", e)
-                                return@withContext null
-                            }
-                            try {
-                                sealedKey = sealed.keyMaterial
-                                AuthAPIHelper.uploadFile(
-                                    file = sealed.file,
-                                    mimeType = SealedUpload.SEALED_MIMETYPE,
-                                    token = token,
-                                    baseUrl = ChatStore.getEffectiveBaseUrl(),
-                                    chatName = working.roomJid.substringBefore('@'),
-                                    clientEncrypted = true
-                                )
-                            } finally {
-                                sealed.file.delete()
-                            }
-                        } else {
-                            AuthAPIHelper.uploadFile(
-                                file = file,
-                                mimeType = files[index].mimeType,
-                                token = token,
-                                baseUrl = ChatStore.getEffectiveBaseUrl(),
-                                chatName = working.roomJid.substringBefore('@')
-                            )
-                        }
-                    } } catch (blocked: com.ethora.chat.core.networking.UploadBlockedSensitiveException) {
-                        withdrawBlockedMedia(working, blocked)
-                        return@forEach
-                    }
-                    if (uploadResult == null) {
-                        markPendingMediaFailed(working, IllegalStateException("Upload failed"))
-                        ChatEventDispatcher.emit(
-                            ChatEvent.MediaUploadResult(
-                                roomJid = working.roomJid,
-                                fileName = working.fileName,
-                                mimeType = working.mimeType,
-                                success = false,
-                                error = IllegalStateException("Upload failed")
-                            )
-                        )
-                        return@forEach
-                    }
-
-                    ChatEventDispatcher.emit(
-                        ChatEvent.MediaUploadResult(
-                            roomJid = working.roomJid,
-                            fileName = uploadResult.filename,
-                            mimeType = uploadResult.mimetype,
-                            success = true
-                        )
-                    )
-                    files[index] = files[index].copy(
-                        uploaded = PendingMediaUploadPayload.from(uploadResult),
-                        sealedKey = sealedKey
-                    )
-                    working = PendingMediaSendQueue.update(working.id) {
-                        it.withFiles(files.toList()).copy(nextRetryAt = 0L)
-                    } ?: return@forEach
-                }
-
-                val uploadResults = files.map { checkNotNull(it.uploaded).toFileUploadResult() }
-                working = PendingMediaSendQueue.update(working.id) {
-                    it.copy(status = PendingMediaSendStatus.READY_TO_SEND, nextRetryAt = 0L)
-                } ?: return@forEach
-
-                updateOptimisticMediaMessage(working, uploadResults)
-
-                if (!client.isFullyConnected() && !client.ensureConnected(15_000)) {
-                    markPendingMediaFailed(working, IllegalStateException("XMPP not connected"))
-                    return@forEach
-                }
-
-                // Entries queued before the caption moved onto the media message still send it
-                // as a follow-up text (captionMessageId is set only for those).
-                // attachments.captionMode: inline rides on the media; separate (default) follows as text.
-                val inlineCaption = ChatStore.getConfig()?.attachments?.captionMode ==
-                    com.ethora.chat.core.config.AttachmentsConfig.CAPTION_INLINE
-                val mediaCaption = if (working.captionMessageId == null && inlineCaption) working.caption else null
-                val sealedKeys = files.mapNotNull { it.sealedKey }
-                val sealed = E2eeRuntime.isE2eeRoom(working.roomJid)
-                if (sealed && sealedKeys.size != files.size) {
-                    // A clear file in an encrypted room would leak it: never send.
-                    markPendingMediaFailed(working, IllegalStateException("Attachment is not sealed"))
-                    return@forEach
-                }
-                val mediaData = buildMediaData(uploadResults, currentUser, mediaCaption, working.replyToMessageId)
-                    .let { data -> if (sealed) data + ("e2eeKeys" to sealedKeys) else data }
-                val sent = try {
-                    client.sendMediaMessage(working.roomJid, mediaData, working.messageId)
-                } catch (e: Exception) {
-                    android.util.Log.e("ChatRoomViewModel", "Error sending queued media message via XMPP", e)
-                    false
-                }
-
-                // Separate caption: sent once, after the media send settled, whatever the outcome.
-                val separateCaption = working.caption?.takeIf {
-                    !inlineCaption && it.isNotBlank() && working.captionMessageId == null
-                }
-                if (separateCaption != null) {
-                    PendingMediaSendQueue.update(working.id) { it.copy(caption = null) }
-                    working = working.copy(caption = null)
-                    sendMessage(separateCaption)
-                }
-                if (sent) {
-                    // Dispatch any companion caption text BEFORE removing the
-                    // queue entry, so that if the dispatch throws / the
-                    // ViewModel is cancelled, the caption isn't silently lost.
-                    val pendingCaption = working.caption
-                    val pendingReply = working.replyToMessageId
-                    val pendingCaptionId = working.captionMessageId
-                    PendingMediaSendQueue.remove(working.id, deleteLocalFile = true)
-                    if (!pendingCaption.isNullOrBlank() && !pendingCaptionId.isNullOrBlank()) {
-                        // Legacy entry: the optimistic caption bubble was added at send time.
-                        // Send the text with customId so the echo merges into that row.
-                        viewModelScope.launch {
-                            val sentId = try {
-                                client.sendMessage(
-                                    roomJID = room.jid,
-                                    messageBody = pendingCaption,
-                                    firstName = currentUser.firstName,
-                                    lastName = currentUser.lastName,
-                                    photo = currentUser.profileImage,
-                                    walletAddress = currentUser.walletAddress,
-                                    isReply = pendingReply != null,
-                                    mainMessage = replyMainMessage(pendingReply),
-                                    customId = pendingCaptionId
-                                )
-                            } catch (e: Exception) {
-                                android.util.Log.e(
-                                    "ChatRoomViewModel",
-                                    "Caption send threw after media XMPP send succeeded",
-                                    e
-                                )
-                                null
-                            }
-                            if (sentId == null) {
-                                // Downgrade-safe flip — if the server already
-                                // echoed this caption while we were awaiting
-                                // `sendMessage`, the helper returns false and
-                                // we leave the row in its confirmed state.
-                                MessageStore.markSendFailedIfStillPending(
-                                    room.jid,
-                                    pendingCaptionId
-                                )
-                            }
-                        }
-                    }
-                    viewModelScope.launch { triggerFastAckFetch() }
-                    ChatEventDispatcher.emit(
-                        ChatEvent.MessageSent(
-                            roomJid = working.roomJid,
-                            messageId = working.messageId,
-                            messageType = MessageType.MEDIA,
-                            user = currentUser,
-                            metadata = mapOf(
-                                "location" to uploadResults.first().location,
-                                "mimetype" to uploadResults.first().mimetype
-                            )
-                        )
-                    )
-                } else {
-                    markPendingMediaFailed(working, IllegalStateException("Failed to send media message via XMPP"))
-                }
-            } finally {
-                mediaQueueInFlight.remove(item.id)
-            }
-        }
-    }
-
-    /**
-     * The server refused a file as explicit content (web F1): never retried, the message is
-     * withdrawn entirely (no tombstone) and the sender is told why.
-     */
-    private fun withdrawBlockedMedia(item: PendingMediaSend, error: Throwable) {
-        PendingMediaSendQueue.remove(item.id, deleteLocalFile = true)
-        MessageStore.removeMessage(item.roomJid, item.messageId)
-        com.ethora.chat.core.store.ChatToasts.showKey(
-            "ts.upload.blocked", isError = true, titleKey = "ts.upload.blockedTitle", long = true
-        )
-        ChatEventDispatcher.emit(
-            ChatEvent.MessageFailed(
-                roomJid = item.roomJid,
-                messageType = MessageType.MEDIA,
-                error = error,
-                metadata = mapOf("fileName" to item.fileName, "mimeType" to item.mimeType)
-            )
-        )
-    }
-
-    /** On Android `java.io.tmpdir` is the app's cache directory. */
-    private fun appCacheDir(): File = File(System.getProperty("java.io.tmpdir") ?: ".")
-
-    private fun markPendingMediaFailed(item: PendingMediaSend, error: Throwable) {
-        // Honor RetryConfig: when autoRetry is false (default) the item goes
-        // straight to PERMANENTLY_FAILED and we never schedule a delayed retry.
-        // The in-flight send that just failed is allowed to complete naturally
-        // (we are inside its finally block); future scheduling is suppressed.
-        val retryCfg = ChatStore.getConfig()?.retryConfig
-            ?: com.ethora.chat.core.config.RetryConfig()
-        val failed = PendingMediaSendQueue.update(item.id) {
-            it.failedForRetry(
-                autoRetry = retryCfg.autoRetry,
-                maxAttempts = retryCfg.maxAttempts
-            )
-        }
-        ChatEventDispatcher.emit(
-            ChatEvent.MessageFailed(
-                roomJid = item.roomJid,
-                messageType = MessageType.MEDIA,
-                error = error,
-                metadata = mapOf("fileName" to item.fileName, "mimeType" to item.mimeType)
-            )
-        )
-        if (!retryCfg.autoRetry) return
-        failed?.let { failedItem ->
-            // Only schedule a follow-up if the item is still in the retry
-            // window. PERMANENTLY_FAILED items are user-action only.
-            if (failedItem.status != PendingMediaSendStatus.FAILED_WAITING_RETRY) return
-            viewModelScope.launch {
-                val delayMs = (failedItem.nextRetryAt - System.currentTimeMillis()).coerceAtLeast(0L)
-                kotlinx.coroutines.delay(delayMs)
-                processPendingMediaQueue()
-            }
-        }
-    }
-
-    private fun updateOptimisticMediaMessage(
-        item: PendingMediaSend,
-        uploadResults: List<com.ethora.chat.core.networking.FileUploadResult>
-    ) {
-        val existing = MessageStore.getMessagesForRoom(item.roomJid)
-            .firstOrNull { it.id == item.messageId }
-        // A sealed upload is ciphertext: the bubble keeps the local picture until the echo.
-        if (E2eeRuntime.isE2eeRoom(item.roomJid)) return
-        val first = uploadResults.first()
-        val updated = existing?.copy(
-            location = first.location,
-            locationPreview = first.locationPreview,
-            fileName = first.filename,
-            mimetype = first.mimetype,
-            originalName = first.originalName,
-            size = first.size,
-            attachments = if (uploadResults.size > 1) uploadResults.map { it.toMessageAttachment() } else null,
-            pending = true
-        ) ?: return
-        MessageStore.updateMessage(item.roomJid, updated)
-    }
-
-    private fun com.ethora.chat.core.networking.FileUploadResult.toMessageAttachment(): MessageAttachment =
-        MessageAttachment(
-            attachmentId = attachmentId,
-            location = location,
-            locationPreview = locationPreview,
-            mimetype = mimetype,
-            originalName = originalName,
-            fileName = filename,
-            size = size,
-            duration = duration
-        )
-
-    private fun buildMediaData(
-        uploadResults: List<com.ethora.chat.core.networking.FileUploadResult>,
-        currentUser: com.ethora.chat.core.models.User,
-        caption: String?,
-        replyToMessageId: String? = null
-    ): Map<String, Any> {
-        val uploadResult = uploadResults.first()
-        val xmppHost = ChatStore.getEffectiveXmppSettings().host
-        val senderJID = currentUser.xmppUsername?.let { "$it@$xmppHost" } ?: ""
-        return buildMap {
-            put("senderJID", senderJID)
-            put("senderFirstName", currentUser.firstName ?: "")
-            put("senderLastName", currentUser.lastName ?: "")
-            put("senderWalletAddress", currentUser.walletAddress ?: "")
-            put("isSystemMessage", "false")
-            put("tokenAmount", "0")
-            put("receiverMessageId", "0")
-            put("mucname", room.name ?: "")
-            put("photoURL", currentUser.profileImage ?: "")
-            put("isMediafile", "true")
-            put("createdAt", uploadResult.createdAt)
-            put("expiresAt", uploadResult.expiresAt ?: "")
-            put("fileName", uploadResult.filename)
-            put("isVisible", uploadResult.isVisible?.toString() ?: "true")
-            put("location", uploadResult.location)
-            put("locationPreview", uploadResult.locationPreview ?: "")
-            put("mimetype", uploadResult.mimetype)
-            put("originalName", uploadResult.originalName)
-            put("ownerKey", uploadResult.ownerKey ?: "")
-            put("size", uploadResult.size)
-            put("duration", uploadResult.duration ?: "")
-            put("updatedAt", uploadResult.updatedAt ?: "")
-            put("userId", uploadResult.userId ?: currentUser.id)
-            put("waveForm", uploadResult.waveForm ?: "")
-            put("attachmentId", uploadResult.attachmentId ?: "")
-            // Web: `attachments` only when there is more than one file; the flat
-            // fields above describe the first file for readers that predate it.
-            if (uploadResults.size > 1) {
-                put("attachments", MessageAttachments.serialize(uploadResults.map { it.toMessageAttachment() }))
-            }
-            if (!caption.isNullOrBlank()) put("caption", caption)
-            // Trust & Safety: only when a file was flagged, so other stanzas stay byte-identical.
-            uploadResults.firstOrNull { it.sensitive }?.let { flagged ->
-                put("isSensitive", "true")
-                flagged.sensitiveCategory?.takeIf { it.isNotBlank() }?.let { put("sensitiveCategory", it) }
-            }
-            // Web parity: a reply to a message carries the parent reference JSON.
-            put("isReply", (replyToMessageId != null).toString())
-            put("showInChannel", "true")
-            put("mainMessage", replyMainMessage(replyToMessageId) ?: "")
-            put("roomJid", room.jid)
-            put("push", "true")
-        }
-    }
+    /** `disableSentLogic`: a message shows once the server has it, with no state before that. */
+    private fun showsSendState(): Boolean = ChatStore.getConfig()?.disableSentLogic != true
 
     private fun restoreQueuedMediaMessages() {
+        if (!showsSendState()) return
         val currentUser = UserStore.currentUser.value ?: return
         PendingMediaSendQueue.items.value
             .filter { it.roomJid == room.jid }
@@ -1383,6 +1029,11 @@ class ChatRoomViewModel(
                     originalName = upload?.originalName ?: first.fileName,
                     size = upload?.size ?: File(first.localFilePath).length().toString(),
                     caption = item.caption?.takeIf { item.captionMessageId == null },
+                    duration = upload?.duration ?: first.duration,
+                    waveForm = upload?.waveForm ?: first.waveForm,
+                    isReply = item.replyToMessageId != null,
+                    showInChannel = if (item.replyToMessageId != null) (!item.threadOnly).toString() else null,
+                    mainMessage = replyMainMessage(item.replyToMessageId),
                     attachments = if (files.size > 1) {
                         files.map { file ->
                             val payload = file.uploaded
@@ -1556,9 +1207,6 @@ class ChatRoomViewModel(
         // Room-keyed "last fast-ack" timestamps — shared across ViewModel
         // instances so switching chats doesn't reset the 600 ms throttle.
         private val fastAckLastByRoom = java.util.concurrent.ConcurrentHashMap<String, Long>()
-        private val mediaQueueInFlight = Collections.newSetFromMap(
-            ConcurrentHashMap<String, Boolean>()
-        )
     }
     
     /**
@@ -1566,6 +1214,8 @@ class ChatRoomViewModel(
      * Optimistic update so UI changes immediately; server echo will confirm via onMessageEdited.
      */
     fun editMessage(messageId: String, newText: String) {
+        val edited = MessageStore.getMessagesForRoom(room.jid).firstOrNull { it.id == messageId }
+        if (edited != null && !E2eeRuntime.canEditMessage(edited)) return
         MessageStore.editMessage(room.jid, messageId, newText)
         ChatEventDispatcher.emit(
             ChatEvent.MessageEdited(
@@ -1583,7 +1233,7 @@ class ChatRoomViewModel(
                 // which is the "edit right after send doesn't work" bug.
                 // Wait for reconcile, then use the row's CURRENT id.
                 val wireId = awaitReconciledId(messageId) ?: messageId
-                xmppClient?.editMessage(room.jid, wireId, newText)
+                xmppClient?.editMessage(room.jid, wireId, newText, wasUnencrypted = edited?.unencrypted == true)
             } catch (e: Exception) {
                 android.util.Log.e("ChatRoomViewModel", "Error editing message", e)
             }
@@ -1638,6 +1288,15 @@ class ChatRoomViewModel(
         val isMedia = existing.isMediafile == "true" ||
             !existing.location.isNullOrBlank() ||
             !existing.fileName.isNullOrBlank()
+        runCatching {
+            ChatStore.getConfig()?.eventHandlers?.onMessageRetry?.invoke(
+                com.ethora.chat.core.config.MessageRetryEvent(
+                    messageId = messageId,
+                    roomJid = room.jid,
+                    messageType = if (isMedia) MessageType.MEDIA else MessageType.TEXT
+                )
+            )
+        }
         if (isMedia) {
             val queued = PendingMediaSendQueue.retryNow(messageId)
             if (queued == null) {
@@ -1649,9 +1308,10 @@ class ChatRoomViewModel(
             return
         }
         val body = existing.body
-        val parent = existing.mainMessage
+        // `mainMessage` is the parent as JSON; a send takes the parent's id.
+        val parent = replyParentIdOf(existing)
         MessageStore.removeMessage(room.jid, messageId)
-        sendMessage(body, parent)
+        sendMessage(body, parent, alsoSendToRoom = parent != null && existing.showInChannel == "true")
     }
 
     /**

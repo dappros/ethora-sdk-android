@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,7 +37,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.ethora.chat.core.config.TranslateContext
 import com.ethora.chat.core.config.TranslateMode
+import com.ethora.chat.core.config.TranslationsConfig
+import com.ethora.chat.ui.styling.chatPalette
+import androidx.compose.runtime.rememberCoroutineScope
 import com.ethora.chat.core.i18n.resolveMessageTranslation
 import com.ethora.chat.core.i18n.resolveReaderLocale
 import com.ethora.chat.core.i18n.resolveTranslateMode
@@ -52,7 +57,7 @@ import com.ethora.chat.ui.i18n.rememberChatTranslator
  *  - Translation off, or nothing translated for this reader: [content] shows the body as sent.
  *  - Auto: a real translation replaces the body, with the original quoted above it.
  *  - Manual: the body stays as sent, with a "Translate" link on incoming messages. The link shows
- *    the translation, and "Show original" closes it again.
+ *    the translation under the original, and "Show original" closes it again.
  *  - An async server marks a message pending: "Translating..." shows until the update arrives.
  *  - An on-demand server is asked per message once the bubble stays on screen for 700 ms.
  *
@@ -77,7 +82,7 @@ fun MessageTranslationBlock(
 
     val translates = config?.translates
     if (translates?.enabled != true) {
-        content(message.body)
+        Box(modifier) { content(message.body) }
         return
     }
 
@@ -115,13 +120,19 @@ fun MessageTranslationBlock(
         }
     }
 
+    val hostTranslate = translates.onTranslate
+    if (mode == TranslateMode.MANUAL && hostTranslate != null) {
+        HostTranslation(message, isUser, translates, readerLocale ?: "en", showNotice, accentColor, modifier, hostTranslate, content)
+        return
+    }
+
     if (mode == TranslateMode.MANUAL) {
         val canAskServer = archiveId != null && roomJid.isNotBlank() && OnDemandTranslation.isAvailable()
         // Own messages never get a Translate link (web: showsTranslateRow requires !isUser).
-        if (isUser || !resolved.needsTranslation ||
+        if (isUser || translates.showTranslateForMessage?.invoke(message) == false || !resolved.needsTranslation ||
             !(resolved.hasTranslation || resolved.isPending || canAskServer || phase != ManualPhase.IDLE)
         ) {
-            content(message.body)
+            Box(modifier) { content(message.body) }
             return
         }
         // Awaiting an async result: it arrived, or the wait lapsed without one.
@@ -131,11 +142,9 @@ fun MessageTranslationBlock(
         }
         if (phase == ManualPhase.LOADING && resolved.hasTranslation) phase = ManualPhase.DONE
         Column(modifier = modifier) {
+            content(resolved.originalText)
             if (phase == ManualPhase.DONE && resolved.hasTranslation) {
-                content(resolved.displayText)
-                if (showNotice) MachineTranslationNotice(t("translation.machineNotice"))
-            } else {
-                content(resolved.originalText)
+                RevealedTranslation(resolved.displayText, showNotice, content)
             }
             val label = when (phase) {
                 ManualPhase.IDLE -> t("action.translate")
@@ -145,7 +154,8 @@ fun MessageTranslationBlock(
             }
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
                 color = accentColor,
                 modifier = Modifier
                     .padding(top = 4.dp)
@@ -183,14 +193,13 @@ fun MessageTranslationBlock(
                 )
             }
         } else {
-            content(message.body)
+            Box(modifier) { content(message.body) }
         }
         return
     }
     Column(modifier = modifier) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
                 .height(IntrinsicSize.Min)
                 .padding(bottom = 6.dp),
             verticalAlignment = Alignment.Top
@@ -204,13 +213,84 @@ fun MessageTranslationBlock(
             Spacer(modifier = Modifier.width(8.dp))
             Text(
                 text = resolved.originalText,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                modifier = Modifier.fillMaxWidth()
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+                color = chatPalette().textSecondary
             )
         }
         content(resolved.displayText)
         if (showNotice) MachineTranslationNotice(t("translation.machineNotice"))
+    }
+}
+
+/** A translation shown on request, under the original it belongs to. */
+@Composable
+private fun RevealedTranslation(text: String, showNotice: Boolean, content: @Composable (String) -> Unit) {
+    val t = rememberChatTranslator()
+    HorizontalDivider(Modifier.padding(vertical = 8.dp), 1.dp, chatPalette().divider)
+    content(text)
+    if (showNotice) MachineTranslationNotice(t("translation.machineNotice"))
+}
+
+/** Manual mode with the host's own translator (`translates.onTranslate`): asked on tap, kept after. */
+@Composable
+private fun HostTranslation(
+    message: Message,
+    isUser: Boolean,
+    translates: TranslationsConfig,
+    targetLocale: String,
+    showNotice: Boolean,
+    accentColor: Color,
+    modifier: Modifier,
+    translate: suspend (String, TranslateContext) -> String?,
+    content: @Composable (String) -> Unit
+) {
+    val t = rememberChatTranslator()
+    val scope = rememberCoroutineScope()
+    var phase by remember(message.id, message.body, targetLocale) { mutableStateOf(ManualPhase.IDLE) }
+    var translated by remember(message.id, message.body, targetLocale) { mutableStateOf<String?>(null) }
+    val source = message.langSource
+    val offered = !isUser && message.body.isNotBlank() && (
+        translates.showTranslateForMessage?.invoke(message)
+            ?: (!source.isNullOrBlank() && ChatI18n.toBaseLanguage(source) != ChatI18n.toBaseLanguage(targetLocale))
+        )
+    Column(modifier) {
+        content(message.body)
+        if (!offered) return@Column
+        val result = translated
+        if (phase == ManualPhase.DONE && result != null) RevealedTranslation(result, showNotice, content)
+        Text(
+            text = t(
+                when (phase) {
+                    ManualPhase.DONE -> "action.showOriginal"
+                    ManualPhase.LOADING, ManualPhase.AWAITING -> "translation.translating"
+                    ManualPhase.FAILED -> "translation.failed"
+                    ManualPhase.IDLE -> "action.translate"
+                }
+            ),
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = accentColor,
+            modifier = Modifier.padding(top = 4.dp).clickable(enabled = phase != ManualPhase.LOADING) {
+                when {
+                    phase == ManualPhase.DONE -> phase = ManualPhase.IDLE
+                    result != null -> phase = ManualPhase.DONE
+                    else -> {
+                        phase = ManualPhase.LOADING
+                        scope.launch {
+                            translated = try {
+                                translate(message.body, TranslateContext(source, targetLocale, message))
+                            } catch (e: kotlinx.coroutines.CancellationException) {
+                                throw e
+                            } catch (e: Exception) {
+                                null
+                            }?.takeIf { it.isNotBlank() }
+                            phase = if (translated != null) ManualPhase.DONE else ManualPhase.FAILED
+                        }
+                    }
+                }
+            }
+        )
     }
 }
 

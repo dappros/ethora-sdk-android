@@ -48,5 +48,19 @@ data class TranslationsConfig(
     val showLanguageSelector: Boolean? = null,
     val showLanguageList: Boolean? = null,
     val showMachineTranslationNotice: Boolean? = null,
-    val languages: List<String>? = null
+    val languages: List<String>? = null,
+    /**
+     * The host's own translator for the "Translate" action. Return the translated text, or null
+     * when there is none. The SDK then asks the server for nothing.
+     */
+    val onTranslate: (suspend (text: String, context: TranslateContext) -> String?)? = null,
+    /** Decides whether a message offers "Translate". Null: when its base language is not the reader's. */
+    val showTranslateForMessage: ((com.ethora.chat.core.models.Message) -> Boolean)? = null
+)
+
+/** What [TranslationsConfig.onTranslate] is told about the message. Locales are BCP-47 tags. */
+data class TranslateContext(
+    val sourceLocale: String?,
+    val targetLocale: String,
+    val message: com.ethora.chat.core.models.Message
 )

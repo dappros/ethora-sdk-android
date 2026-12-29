@@ -51,7 +51,20 @@ data class ChatEventHandlers(
     /** Every inbound `<message/>` stanza, raw, before any SDK routing (web `onXmppEvent`). */
     val onXmppEvent: ((XmppMessageEvent) -> Unit)? = null,
     /** The chat component config changed on the server (web `onChatComponentConfigUpdated`). */
-    val onChatComponentConfigUpdated: ((appId: String, version: String) -> Unit)? = null
+    val onChatComponentConfigUpdated: ((appId: String, version: String) -> Unit)? = null,
+    /** The appearance picked in settings, also reported once on start; isDark is what is shown (RN `onThemeChange`). */
+    val onThemeChange: ((preference: ChatColorScheme, isDark: Boolean) -> Unit)? = null,
+    /** The push switch in settings was flipped (RN `onPushNotificationsToggle`). */
+    val onPushNotificationsToggle: ((enabled: Boolean) -> Unit)? = null,
+    /** The user pressed Retry on a failed message (RN `onMessageRetry`). */
+    val onMessageRetry: ((MessageRetryEvent) -> Unit)? = null
+)
+
+/** A failed message is sent again. */
+data class MessageRetryEvent(
+    val messageId: String,
+    val roomJid: String,
+    val messageType: MessageType
 )
 
 /** Web `XmppMessageEvent`: an E2EE payload may still be encrypted. */

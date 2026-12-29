@@ -70,6 +70,8 @@ class MessageSearchLogicTest {
         assertTrue(isBackwardsDateRange("2026-07-15", "2026-07-14"))
         assertFalse(isBackwardsDateRange("2026-07-14", "2026-07-15"))
         assertFalse(isBackwardsDateRange("", "2026-07-14"))
+        // Still being typed: not a range yet.
+        assertFalse(isBackwardsDateRange("2026-07-15", "2026-0"))
     }
 
     @Test

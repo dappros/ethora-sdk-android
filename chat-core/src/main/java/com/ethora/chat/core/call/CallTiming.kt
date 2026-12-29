@@ -40,6 +40,30 @@ object CallTiming {
     }
 }
 
+/** The moment both sides were in a LiveKit call, so both show the same time (RN `useSharedCallElapsed`). */
+object CallAnchor {
+    /** LiveKit reports the join time in seconds or milliseconds depending on the version. */
+    fun toMs(joinedAt: Long?): Long? = joinedAt?.takeIf { it > 0 }?.let { if (it < 100_000_000_000L) it * 1000 else it }
+
+    /**
+     * 1:1: when the later of the two joined. Group: when the first person joined, once at least
+     * two are in. Null while we are alone; [now] when the server did not say.
+     */
+    fun anchor(isGroup: Boolean, localJoinedAt: Long?, remoteJoinedAt: List<Long?>, now: Long): Long? {
+        if (remoteJoinedAt.isEmpty()) return null
+        val local = toMs(localJoinedAt)
+        val remotes = remoteJoinedAt.mapNotNull { toMs(it) }
+        val at = if (isGroup) {
+            val joins = listOfNotNull(local) + remotes
+            if (joins.size >= 2) joins.min() else now
+        } else {
+            val remote = remotes.firstOrNull()
+            if (local != null && remote != null) maxOf(local, remote) else now
+        }
+        return minOf(at, now)
+    }
+}
+
 /**
  * Calls this device already accepted, declined or saw end (web/RN "handled calls"): a replayed
  * call-token or push for one of them never rings again. Kept for [TTL_MS].

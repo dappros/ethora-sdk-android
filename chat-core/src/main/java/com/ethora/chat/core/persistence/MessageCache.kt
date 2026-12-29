@@ -44,7 +44,9 @@ data class MessageEntity(
     /** JSON array of the message's files (web `attachments`), null for single-file messages. */
     val attachments: String? = null,
     /** Caption typed with the files. */
-    val caption: String? = null
+    val caption: String? = null,
+    /** Length of a voice message in seconds. */
+    val duration: String? = null
 ) {
     fun toMessage(): Message {
         return Message(
@@ -80,6 +82,7 @@ data class MessageEntity(
             xmppId = xmppId,
             xmppFrom = xmppFrom,
             waveForm = waveForm,
+            duration = duration,
             attachments = attachments?.let { MessageAttachments.parse(it) }?.takeIf { it.isNotEmpty() },
             caption = caption
         )
@@ -118,6 +121,7 @@ data class MessageEntity(
                 xmppId = message.xmppId,
                 xmppFrom = message.xmppFrom,
                 waveForm = message.waveForm,
+                duration = message.duration,
                 attachments = message.attachments?.takeIf { it.isNotEmpty() }?.let { MessageAttachments.serialize(it) },
                 caption = message.caption
             )
@@ -152,7 +156,7 @@ interface MessageDao {
 /**
  * Chat database
  */
-@Database(entities = [MessageEntity::class], version = 2, exportSchema = false)
+@Database(entities = [MessageEntity::class], version = 3, exportSchema = false)
 abstract class ChatDatabase : RoomDatabase() {
     abstract fun messageDao(): MessageDao
 
@@ -165,6 +169,13 @@ abstract class ChatDatabase : RoomDatabase() {
             }
         }
 
+        /** v2 -> v3: `duration` of voice messages. Existing rows keep null. */
+        val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE messages ADD COLUMN duration TEXT")
+            }
+        }
+
         @Volatile
         private var INSTANCE: ChatDatabase? = null
 
@@ -174,7 +185,7 @@ abstract class ChatDatabase : RoomDatabase() {
                     context.applicationContext,
                     ChatDatabase::class.java,
                     "chat_database"
-                ).addMigrations(MIGRATION_1_2).build()
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3).build()
                 INSTANCE = instance
                 instance
             }

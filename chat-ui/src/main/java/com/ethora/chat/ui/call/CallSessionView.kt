@@ -1,29 +1,31 @@
 package com.ethora.chat.ui.call
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentSize
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -33,32 +35,46 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.ethora.chat.core.call.CallKind
+import com.ethora.chat.core.call.CallService
+import com.ethora.chat.core.call.CallStore
 import com.ethora.chat.core.call.GroupCallTiles
 import com.ethora.chat.core.call.GroupTileInput
-import com.ethora.chat.core.xmpp.XMPPClient
+import com.ethora.chat.core.config.VideoCallIcons
+import com.ethora.chat.ui.components.ChatAvatar
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import com.ethora.chat.ui.styling.chatPalette
 import io.livekit.android.renderer.TextureViewRenderer
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.VideoTrack
 import livekit.org.webrtc.EglBase
+import livekit.org.webrtc.RendererCommon
+
+private const val GRID_GAP = 8
+private const val GRID_PADDING = 12
+
+internal fun scalingOf(fit: Boolean): RendererCommon.ScalingType =
+    if (fit) RendererCommon.ScalingType.SCALE_ASPECT_FIT else RendererCommon.ScalingType.SCALE_ASPECT_FILL
 
 /**
  * Active LiveKit call screen. The room lives in [LiveKitRuntime] (so minimising or recreating
  * the screen does not drop the call); this composable asks for the devices, starts the session
- * and draws it: a remote video with a small self view for a 1:1 call, a grid of everybody for
- * a group call (active speaker outlined, mic-off badge, at most nine tiles). Port of web
- * `VideoCallSession` and its group content.
+ * and draws it: the 1:1 stage, or a grid of everybody for a group call.
  *
  * Camera and microphone access are requested first. A refusal does not fail the call: the user
  * stays connected and can turn devices on later.
  */
 @Composable
-fun CallSessionView(
+internal fun CallSessionView(
     token: String,
     livekitUrl: String,
     kind: CallKind,
@@ -66,7 +82,7 @@ fun CallSessionView(
     title: String,
     startWithCameraOn: Boolean,
     startWithMicOn: Boolean,
-    xmppClient: XMPPClient?,
+    icons: VideoCallIcons?,
     onMinimize: () -> Unit,
     onHangup: () -> Unit
 ) {
@@ -76,7 +92,7 @@ fun CallSessionView(
 
     val session = remember(token) {
         LiveKitRuntime.acquire(token) {
-            LiveKitCallSession(context, token, livekitUrl, isVideo, isGroup) { xmppClient }
+            LiveKitCallSession(context, token, livekitUrl, isVideo, isGroup) { CallService.clientProvider?.invoke() }
         }
     }
     LaunchedEffect(session, permissions.resolved) {
@@ -84,240 +100,180 @@ fun CallSessionView(
             session.start(permissions.mic, permissions.camera, startWithMicOn, startWithCameraOn)
         }
     }
-
     val snap by session.snapshot.collectAsState()
-    val router by CallAudioRoute.router.collectAsState()
-    val route = router?.selected?.collectAsState()?.value
-    val routes = router?.available?.collectAsState()?.value.orEmpty()
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0B1220))
-    ) {
-        if (isGroup) {
-            GroupGrid(
-                session = session,
-                title = title,
-                snapshot = snap,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .padding(top = 56.dp, bottom = 112.dp)
-            )
-        } else {
-            OneToOne(session = session, title = title, isVideo = isVideo, snapshot = snap)
-        }
-
-        MinimizeButton(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(12.dp),
-            onClick = onMinimize
-        )
-
-        CallControlBar(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp),
-            isVideo = isVideo,
-            micOn = snap.micOn,
-            cameraOn = snap.cameraOn,
-            route = route,
-            showRouteButton = routes.size > 1,
-            onToggleMic = { session.toggleMic() },
-            onToggleCamera = { session.toggleCamera() },
-            onFlipCamera = { session.flipCamera() },
-            onToggleRoute = { router?.toggle() },
-            onHangup = onHangup
+    if (isGroup) {
+        GroupCallView(session, snap, title, isVideo, icons, onMinimize, onHangup)
+        return
+    }
+    OneToOneCallStage(
+        name = title,
+        isVideo = isVideo,
+        hasRemoteVideo = snap.remoteVideo != null,
+        hasLocalVideo = snap.localVideo != null,
+        icons = icons,
+        onMinimize = onMinimize,
+        onHangup = onHangup
+    ) { source, fit, modifier ->
+        val local = source == CallVideoSource.LOCAL
+        VideoView(
+            track = if (local) snap.localVideo else snap.remoteVideo,
+            eglContext = session.eglBase.eglBaseContext,
+            mirror = local && snap.facing == CameraPosition.FRONT,
+            modifier = modifier,
+            fit = fit
         )
     }
 }
 
+/** Everybody in the room as a scrolling grid of tiles, whoever speaks outlined (RN `GroupCallView`). */
 @Composable
-private fun OneToOne(
+private fun GroupCallView(
     session: LiveKitCallSession,
+    snapshot: LiveKitCallSnapshot,
     title: String,
     isVideo: Boolean,
-    snapshot: LiveKitCallSnapshot
+    icons: VideoCallIcons?,
+    onMinimize: () -> Unit,
+    onHangup: () -> Unit
 ) {
-    Box(modifier = Modifier.fillMaxSize()) {
-        if (isVideo && snapshot.remoteVideo != null) {
-            VideoView(
-                track = snapshot.remoteVideo,
-                eglContext = session.eglBase.eglBaseContext,
-                mirror = false,
-                modifier = Modifier.fillMaxSize()
-            )
+    val t = rememberChatTranslator()
+    val top = callTopInset()
+    val call by CallStore.state.collectAsState()
+    val elapsed = rememberCallElapsed(call.connectedAt)
+    val media = snapshot.media
+    val you = t("call.participant.you")
+    val people = remember(snapshot.participants) { GroupCallTiles.ordered(snapshot.participants) }
+    val videoIds = remember(people, isVideo) { if (isVideo) GroupCallTiles.pickVideoTiles(people) else emptySet() }
+    val landscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val columns = GroupCallTiles.columns(people.size, landscape)
+    val status = callStatusText(t, media, isGroup = true, elapsed = elapsed).let {
+        if (elapsed != null && media.remoteJoined && !media.reconnecting) {
+            "${t("call.status.participants", mapOf("count" to people.size))} · $it"
         } else {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                CallAvatar(name = title, size = 120.dp)
-                Text(
-                    text = title.ifBlank { "Call" },
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Normal
-                )
-                Text(
-                    text = if (isVideo) "Waiting for video" else "In audio call",
-                    color = Color.White.copy(alpha = 0.7f),
-                    fontSize = 14.sp
-                )
-            }
-        }
-
-        if (isVideo && snapshot.localVideo != null && snapshot.cameraOn) {
-            VideoView(
-                track = snapshot.localVideo,
-                eglContext = session.eglBase.eglBaseContext,
-                mirror = snapshot.facing == CameraPosition.FRONT,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(12.dp)
-                    .size(width = 110.dp, height = 160.dp)
-                    .clip(RoundedCornerShape(12.dp))
-            )
+            it
         }
     }
-}
+    val speaking = GroupCallTiles.speakingNames(people, you)
 
-/** Everybody in the room as a grid of tiles (web `GroupCallContent`). */
-@Composable
-private fun GroupGrid(
-    session: LiveKitCallSession,
-    title: String,
-    snapshot: LiveKitCallSnapshot,
-    modifier: Modifier
-) {
-    val landscape = LocalConfiguration.current.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
-    val selection = remember(snapshot.participants) { GroupCallTiles.select(snapshot.participants) }
-    val columns = GroupCallTiles.columns(selection.tiles.size, landscape)
-    val rows = GroupCallTiles.rows(selection.tiles.size, columns)
-
-    Column(modifier = modifier.padding(horizontal = 8.dp)) {
-        Text(
-            text = title.ifBlank { "Group call" },
-            color = Color.White,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 56.dp)
-        )
-        val count = snapshot.participants.size
-        Text(
-            text = if (!snapshot.connected) "Connecting" else if (count <= 1) "Waiting for others" else "$count participants",
-            color = Color.White.copy(alpha = 0.7f),
-            fontSize = 13.sp,
-            modifier = Modifier.padding(horizontal = 56.dp, vertical = 2.dp)
-        )
-        if (selection.hidden > 0) {
-            Text(
-                text = "+${selection.hidden} more",
-                color = Color.White,
-                fontSize = 12.sp,
-                modifier = Modifier
-                    .padding(top = 4.dp, start = 56.dp)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0x33FFFFFF))
-                    .padding(horizontal = 10.dp, vertical = 3.dp)
-            )
-        }
-        Column(
-            modifier = Modifier.weight(1f).fillMaxWidth().padding(top = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            for (row in 0 until rows) {
-                Row(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+    Box(Modifier.fillMaxSize().background(CallCanvas)) {
+        Column(Modifier.fillMaxSize()) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(start = 64.dp, end = 64.dp, top = 14.dp + top, bottom = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Text(
+                    text = title.ifBlank { t(if (isVideo) "call.groupVideoCall" else "call.groupAudioCall") },
+                    color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.SemiBold,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis
+                )
+                Text(status, color = CallTextMuted, fontSize = 13.sp, style = TabularNums, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (speaking.isNotEmpty()) {
+                    Text(
+                        t("call.status.speaking", mapOf("names" to speaking.joinToString(", "))),
+                        color = CallTextMuted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            media.deviceError?.let { DeviceErrorBanner(it, Modifier.padding(start = 16.dp, end = 16.dp, bottom = 8.dp)) }
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val tileWidth = (maxWidth - (GRID_PADDING * 2).dp - (GRID_GAP * (columns - 1)).dp) / columns
+                val tileHeight = tileWidth * GroupCallTiles.heightRatio(columns, isVideo)
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(start = GRID_PADDING.dp, end = GRID_PADDING.dp, bottom = GRID_PADDING.dp),
+                    verticalArrangement = Arrangement.spacedBy(GRID_GAP.dp)
                 ) {
-                    for (column in 0 until columns) {
-                        val tile = selection.tiles.getOrNull(row * columns + column)
-                        if (tile == null) {
-                            Box(modifier = Modifier.weight(1f))
-                        } else {
-                            ParticipantTile(
-                                tile = tile,
-                                video = snapshot.videoById[tile.id],
-                                eglContext = session.eglBase.eglBaseContext,
-                                mirror = tile.isLocal && snapshot.facing == CameraPosition.FRONT,
-                                modifier = Modifier.weight(1f)
-                            )
+                    people.chunked(columns).forEach { row ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(GRID_GAP.dp, Alignment.CenterHorizontally)
+                        ) {
+                            row.forEach { person ->
+                                key(person.id) {
+                                    ParticipantTile(
+                                        person = person,
+                                        name = if (person.isLocal) you else person.name,
+                                        video = snapshot.videoById[person.id].takeIf { person.id in videoIds },
+                                        eglContext = session.eglBase.eglBaseContext,
+                                        mirror = person.isLocal && snapshot.facing == CameraPosition.FRONT,
+                                        width = tileWidth,
+                                        height = tileHeight
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
+            CallControlBar(isVideo = isVideo, icons = icons, onHangup = onHangup)
         }
+        OverlayButton(
+            icon = ChatIcons.CallMinimize,
+            description = t("call.action.minimize"),
+            start = 16.dp,
+            top = 12.dp + top,
+            background = Color.White.copy(alpha = 0.14f),
+            onClick = onMinimize
+        )
     }
 }
 
 /** One participant: live video or an avatar, the name, a mic-off badge, and an outline while speaking. */
 @Composable
 private fun ParticipantTile(
-    tile: GroupTileInput,
+    person: GroupTileInput,
+    name: String,
     video: VideoTrack?,
     eglContext: EglBase.Context,
     mirror: Boolean,
-    modifier: Modifier
+    width: Dp,
+    height: Dp
 ) {
-    val outline = if (tile.speaking) {
-        Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(14.dp))
-    } else {
-        Modifier.border(1.dp, Color(0x1FFFFFFF), RoundedCornerShape(14.dp))
-    }
+    val t = rememberChatTranslator()
+    val shape = RoundedCornerShape(16.dp)
+    val micOff = t("call.participant.micOff")
     Box(
-        modifier = modifier
-            .fillMaxSize()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Color(0xFF111827))
-            .then(outline)
+        modifier = Modifier.size(width, height).clip(shape).background(Color(0xFF111827)),
+        contentAlignment = Alignment.Center
     ) {
         if (video != null) {
             VideoView(track = video, eglContext = eglContext, mirror = mirror, modifier = Modifier.fillMaxSize())
         } else {
-            Box(modifier = Modifier.align(Alignment.Center)) {
-                CallAvatar(name = tile.name, size = 64.dp)
-            }
+            ChatAvatar(name = name, imageUrl = null, size = (width * 0.4f).coerceIn(48.dp, 96.dp))
         }
         Row(
             modifier = Modifier
                 .align(Alignment.BottomStart)
                 .padding(8.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0x80000000))
+                .widthIn(max = width * 0.9f)
+                .clip(RoundedCornerShape(percent = 50))
+                .background(Color.Black.copy(alpha = 0.5f))
                 .padding(horizontal = 8.dp, vertical = 3.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            if (tile.micMuted) {
+            if (person.micMuted) {
                 Box(
-                    modifier = Modifier.size(18.dp).clip(CircleShape).background(Color(0xFFE53935)),
+                    modifier = Modifier.size(18.dp).clip(CircleShape).background(CallDanger).semantics { contentDescription = micOff },
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.MicOff,
-                        contentDescription = "Microphone is off",
-                        tint = Color.White,
-                        modifier = Modifier.size(12.dp)
-                    )
+                    Icon(ChatIcons.CallMicOff, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
                 }
             }
-            Text(
-                text = if (tile.isLocal) "${tile.name} (You)" else tile.name,
-                color = Color.White,
-                fontSize = 13.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
+            Text(name, color = Color.White, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
+        // On top of the picture, so the outline is never covered.
+        Box(
+            Modifier.fillMaxSize().border(
+                width = if (person.speaking) 3.dp else 1.dp,
+                color = if (person.speaking) chatPalette().primary else Color.White.copy(alpha = 0.12f),
+                shape = shape
+            )
+        )
     }
 }
 
@@ -327,20 +283,26 @@ private fun VideoView(
     track: VideoTrack?,
     eglContext: EglBase.Context,
     mirror: Boolean,
-    modifier: Modifier
+    modifier: Modifier,
+    fit: Boolean = false
 ) {
     var renderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
 
     AndroidView(
-        modifier = modifier,
+        // Shown whole: the view may take less than the stage, so it keeps the picture's own shape.
+        modifier = if (fit) modifier.wrapContentSize() else modifier,
         factory = { ctx ->
             TextureViewRenderer(ctx).apply {
                 init(eglContext, null)
                 setMirror(mirror)
+                setScalingType(scalingOf(fit))
                 renderer = this
             }
         },
-        update = { view -> view.setMirror(mirror) }
+        update = { view ->
+            view.setMirror(mirror)
+            view.setScalingType(scalingOf(fit))
+        }
     )
 
     DisposableEffect(track, renderer) {

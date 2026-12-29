@@ -1,17 +1,20 @@
 package com.ethora.chat.ui.call
 
+import android.content.Context
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.StartOffset
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.material.icons.filled.OpenInFull
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.produceState
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
-import com.ethora.chat.core.call.CallSignaling
-import kotlinx.coroutines.delay
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,49 +22,61 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Call
-import androidx.compose.material.icons.filled.CallEnd
-import androidx.compose.material.icons.filled.Videocam
-import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import com.ethora.chat.core.call.CallDirection
 import com.ethora.chat.core.call.CallKind
 import com.ethora.chat.core.call.CallPhase
+import com.ethora.chat.core.call.CallPushText
 import com.ethora.chat.core.call.CallService
 import com.ethora.chat.core.call.CallState
 import com.ethora.chat.core.call.CallStore
-import com.ethora.chat.core.call.p2p.remoteEndNotice
+import com.ethora.chat.core.config.VideoCallIcons
 import com.ethora.chat.core.config.VideoCallsConfig
 import com.ethora.chat.core.xmpp.XMPPClient
-
-private val DANGER = Color(0xFFE53935)
-private val ACCEPT = Color(0xFF10B981)
+import com.ethora.chat.ui.components.ChatAvatar
+import com.ethora.chat.ui.i18n.ChatTranslator
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import com.ethora.chat.ui.styling.chatPalette
 
 /**
  * Call UI: incoming ring, outgoing ring, error card and the active session.
- * Mount once at the root of the chat so a call rings on any screen. Port of
- * web `VideoCallOverlay`. Renders nothing while idle or when calls are off.
+ * Mount once at the root of the chat so a call rings on any screen. Port of RN
+ * `VideoCallOverlay`. Renders nothing while idle or when calls are off.
  *
- * During the media session the screen can be minimised to a strip (back press or the
- * minimise button) and the call goes on; the audio route, the ongoing-call notification and
- * the session itself are owned by the call, not by this screen.
+ * During the media session the screen can be minimised to a strip (back press, the minimise
+ * button or a swipe up) and the call goes on; the audio route, the ongoing-call notification
+ * and the session itself are owned by the call, not by this screen.
  */
 @Composable
 fun CallOverlayHost(
@@ -72,349 +87,293 @@ fun CallOverlayHost(
     val minimized by CallUi.minimized.collectAsState()
     val permissionsEpoch by CallUi.permissionsEpoch.collectAsState()
     val appContext = LocalContext.current.applicationContext
+    var wasMinimized by remember { mutableStateOf(false) }
 
-    // "Answer" on the incoming-call notification: ring from the push payload and accept at once.
-    LaunchedEffect(videoCalls?.enabled) {
-        if (videoCalls?.enabled == true) {
-            IncomingCallNotifier.takePendingAnswer()?.let { data ->
-                if (CallSignaling.ringFromPush(data)) CallService.acceptIncoming()
-            }
-        }
-    }
+    // Actions without a screen (notification buttons) signal the peer through the live client.
+    SideEffect { if (xmppClient != null) CallService.clientProvider = { xmppClient } }
 
-    if (videoCalls?.enabled != true || call.phase == CallPhase.IDLE) return
+    val enabled = videoCalls?.enabled == true
+    if (enabled && call.phase == CallPhase.RINGING_INCOMING) RingVibration()
 
-    // The server may publish its own LiveKit URL with the call-token (system account only); else the configured one.
-    val livekitUrl = (call.livekitUrl ?: videoCalls.livekitUrl).trim()
-    val showSession = !call.isP2p &&
-        (call.phase == CallPhase.CONNECTING || call.phase == CallPhase.IN_CALL) &&
-        call.token != null && livekitUrl.isNotEmpty()
-    // A p2p call has no LiveKit token: its own WebRTC session runs from the moment the
-    // server answered the dial (caller) or the callee accepted.
-    val showP2p = call.isP2p && !call.callId.isNullOrBlank() && when (call.direction) {
-        CallDirection.OUTGOING ->
-            call.phase == CallPhase.REQUESTING || call.phase == CallPhase.CONNECTING || call.phase == CallPhase.IN_CALL
-        CallDirection.INCOMING -> call.phase == CallPhase.CONNECTING || call.phase == CallPhase.IN_CALL
-        null -> false
-    }
-    val inMedia = showSession || showP2p
+    val livekitUrl = livekitUrlOf(call, videoCalls)
+    val transport = if (enabled) callTransport(call, livekitUrl) else null
+    val inMedia = transport != null
 
     // Audio routing and the ongoing-call notification belong to the media session. Both are
     // released by the call itself (see CallStore.addReleaseHook), not by this screen.
     LaunchedEffect(inMedia) {
         if (inMedia) CallAudioRoute.start(appContext, call.kind == CallKind.VIDEO)
     }
-    LaunchedEffect(inMedia, permissionsEpoch, call.connectedAt) {
-        if (inMedia) {
-            CallForegroundService.start(appContext, call.roomName.orEmpty(), call.kind == CallKind.VIDEO, call.connectedAt)
-        }
+    LaunchedEffect(inMedia, permissionsEpoch) {
+        if (inMedia) CallForegroundService.start(appContext)
+    }
+    LaunchedEffect(inMedia, minimized) {
+        if (!inMedia) wasMinimized = false else if (minimized) wasMinimized = true
     }
 
+    if (!enabled || call.phase == CallPhase.IDLE) return
+
+    if (inMedia && minimized) {
+        // The session screens stay composed only while expanded; the call lives in its runtime.
+        DockedCallBar()
+        return
+    }
+
+    var collapse by remember(inMedia) { mutableStateOf(false) }
     // Back press = Esc on web: decline a ring, dismiss an error, minimise a live call.
     val onBack: () -> Unit = {
         when {
             call.phase == CallPhase.RINGING_INCOMING -> CallService.declineIncoming(xmppClient)
             call.phase == CallPhase.ERROR -> CallService.dismissError()
-            inMedia -> CallUi.setMinimized(true)
+            inMedia -> collapse = true
             else -> CallService.hangUp(xmppClient)
         }
     }
-
-    if (inMedia && minimized) {
-        CallStrip(
-            call = call,
-            onExpand = { CallUi.setMinimized(false) },
-            onHangup = { CallService.hangUp(xmppClient) }
-        )
-    }
-
-    // The session screens stay composed only while expanded; the call lives in its runtime.
-    if (inMedia && minimized) return
 
     Dialog(
         onDismissRequest = onBack,
         properties = DialogProperties(
             usePlatformDefaultWidth = false,
-            dismissOnClickOutside = false
+            dismissOnClickOutside = false,
+            decorFitsSystemWindows = false
         )
     ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(if (inMedia) Color(0xFF0B1220) else Color(0xB3000000)),
-            contentAlignment = Alignment.Center
-        ) {
-            when {
-                showSession -> CallSessionView(
-                    token = call.token.orEmpty(),
-                    livekitUrl = livekitUrl,
-                    kind = call.kind,
-                    isGroup = call.isGroup,
-                    title = call.roomName.orEmpty(),
-                    startWithCameraOn = videoCalls.startWithCameraOn,
-                    startWithMicOn = videoCalls.startWithMicOn,
-                    xmppClient = xmppClient,
-                    onMinimize = { CallUi.setMinimized(true) },
-                    onHangup = { CallService.hangUp(xmppClient) }
-                )
-                showP2p -> P2PSessionView(
-                    call = call,
-                    title = call.roomName.orEmpty(),
-                    startWithCameraOn = videoCalls.startWithCameraOn,
-                    startWithMicOn = videoCalls.startWithMicOn,
-                    xmppClient = xmppClient,
-                    onConnected = { CallService.markConnected() },
-                    onRemoteEnd = { reason ->
-                        // A failure on the peer's side is shown; a normal hang up just closes the call.
-                        val notice = remoteEndNotice(reason)
-                        if (notice != null) CallService.reportError(notice) else CallService.hangUp(xmppClient)
-                    },
-                    onFailed = { CallService.reportError(it) },
-                    onMinimize = { CallUi.setMinimized(true) },
-                    onHangup = { CallService.hangUp(xmppClient) }
-                )
-                call.phase == CallPhase.RINGING_INCOMING -> RingCard(
-                    title = incomingTitle(call),
-                    subtitle = ringSubtitle(call),
-                    name = call.roomName,
-                    kind = call.kind,
-                    incoming = true,
-                    errorMessage = null,
-                    onAccept = { CallService.acceptIncoming() },
-                    onDecline = { CallService.declineIncoming(xmppClient) },
-                    onCancel = null,
-                    onDismiss = null
-                )
-                call.phase == CallPhase.ERROR -> RingCard(
-                    title = if (isNoAnswer(call)) CallService.NO_ANSWER_MESSAGE else "Call failed",
-                    subtitle = if (isNoAnswer(call)) ringSubtitle(call) else "Please try again later",
-                    name = call.roomName,
-                    kind = call.kind,
-                    incoming = false,
-                    errorMessage = call.error.takeUnless { isNoAnswer(call) },
-                    onAccept = null,
-                    onDecline = null,
-                    onCancel = null,
-                    onDismiss = { CallService.dismissError() }
-                )
-                call.phase == CallPhase.CONNECTING && livekitUrl.isEmpty() -> RingCard(
-                    title = "Call failed",
-                    subtitle = "Please try again later",
-                    name = call.roomName,
-                    kind = call.kind,
-                    incoming = false,
-                    errorMessage = "Video calls unavailable: missing livekitUrl in videoCalls config",
-                    onAccept = null,
-                    onDecline = null,
-                    onCancel = null,
-                    onDismiss = { CallService.dismissError() }
-                )
-                else -> RingCard(
-                    title = if (call.phase == CallPhase.CONNECTING) "Connecting…" else "Calling…",
-                    subtitle = if (call.phase == CallPhase.CONNECTING) {
-                        if (call.isP2p) "Connecting…" else "Connecting to room"
-                    } else {
-                        ringSubtitle(call)
-                    },
-                    name = call.roomName,
-                    kind = call.kind,
-                    incoming = false,
-                    errorMessage = null,
-                    onAccept = null,
-                    onDecline = null,
-                    onCancel = { CallService.hangUp(xmppClient) },
-                    onDismiss = null
-                )
+        // The scrim is ours: the window's own dimming would show around the shrinking screen.
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        SideEffect { window?.setDimAmount(0f) }
+
+        if (transport != null) {
+            CollapsibleCallSurface(
+                enterFromBar = wasMinimized,
+                collapseRequested = collapse,
+                barColor = chatPalette().success,
+                onCollapsed = { CallUi.setMinimized(true) }
+            ) {
+                val hangUp = { CallService.hangUp(xmppClient); Unit }
+                when (transport) {
+                    CallTransport.LIVEKIT -> CallSessionView(
+                        token = call.token.orEmpty(),
+                        livekitUrl = livekitUrl,
+                        kind = call.kind,
+                        isGroup = call.isGroup,
+                        title = call.roomName.orEmpty(),
+                        startWithCameraOn = videoCalls?.startWithCameraOn != false,
+                        startWithMicOn = videoCalls?.startWithMicOn != false,
+                        icons = videoCalls?.icons,
+                        onMinimize = { collapse = true },
+                        onHangup = hangUp
+                    )
+                    CallTransport.P2P -> P2PSessionView(
+                        call = call,
+                        title = call.roomName.orEmpty(),
+                        startWithCameraOn = videoCalls?.startWithCameraOn != false,
+                        startWithMicOn = videoCalls?.startWithMicOn != false,
+                        icons = videoCalls?.icons,
+                        onMinimize = { collapse = true },
+                        onHangup = hangUp
+                    )
+                }
+            }
+        } else {
+            Box(
+                modifier = Modifier.fillMaxSize().background(chatPalette().overlay),
+                contentAlignment = Alignment.Center
+            ) {
+                RingScreen(call, livekitUrl, videoCalls?.icons, xmppClient)
             }
         }
     }
 }
 
-/** The minimised call: a strip at the top with the name, the running time, expand and hang up. */
+/** The card of a call without media: ringing, dialling or failed. */
 @Composable
-private fun CallStrip(call: CallState, onExpand: () -> Unit, onHangup: () -> Unit) {
-    val elapsed by produceState(0L, call.connectedAt) {
-        while (true) {
-            val since = call.connectedAt
-            value = if (since == null) 0L else ((System.currentTimeMillis() - since) / 1000).coerceAtLeast(0L)
-            delay(1_000)
-        }
-    }
-    Popup(
-        alignment = Alignment.TopCenter,
-        properties = PopupProperties(focusable = false)
-    ) {
-        Row(
-            modifier = Modifier
-                .statusBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp)
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(16.dp))
-                .background(Color(0xFF0B1220))
-                .clickable(onClick = onExpand)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            Icon(
-                imageVector = if (call.kind == CallKind.AUDIO) Icons.Filled.Call else Icons.Filled.Videocam,
-                contentDescription = null,
-                tint = ACCEPT
-            )
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = call.roomName.orEmpty().ifBlank { "Call" },
-                    color = Color.White,
-                    fontSize = 15.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Text(
-                    text = if (call.connectedAt == null) "Connecting" else formatCallDuration(elapsed),
-                    color = Color.White.copy(alpha = 0.7f),
-                    fontSize = 12.sp
-                )
-            }
-            ControlCircle(
-                icon = Icons.Filled.OpenInFull,
-                description = "Return to call",
-                background = Color(0x33FFFFFF),
-                onClick = onExpand,
-                size = 36
-            )
-            ControlCircle(
-                icon = Icons.Filled.CallEnd,
-                description = "End call",
-                background = DANGER,
-                onClick = onHangup,
-                size = 36
-            )
-        }
+private fun RingScreen(call: CallState, livekitUrl: String, icons: VideoCallIcons?, client: XMPPClient?) {
+    val t = rememberChatTranslator()
+    val missingUrl = call.phase == CallPhase.CONNECTING && !call.isP2p && livekitUrl.isEmpty()
+    when {
+        call.phase == CallPhase.RINGING_INCOMING -> RingCard(
+            title = t(CallPushText.incomingTitleKey(call.kind, call.isGroup)),
+            subtitle = ringSubtitle(call, t),
+            call = call,
+            icons = icons,
+            onAccept = { CallService.acceptIncoming() },
+            onDecline = { CallService.declineIncoming(client) }
+        )
+        call.phase == CallPhase.ERROR && call.noAnswer -> RingCard(
+            title = t("call.noAnswer"),
+            subtitle = ringSubtitle(call, t),
+            call = call,
+            icons = icons,
+            onDismiss = { CallService.dismissError() }
+        )
+        call.phase == CallPhase.ERROR || missingUrl -> RingCard(
+            title = t("call.failed"),
+            subtitle = t("call.tryAgainLater"),
+            call = call,
+            icons = icons,
+            errorMessage = if (missingUrl) t("call.error.missingLivekitUrl") else call.error,
+            onDismiss = { CallService.dismissError() }
+        )
+        else -> RingCard(
+            title = t(if (call.phase == CallPhase.CONNECTING) "call.connecting" else "call.calling"),
+            subtitle = when {
+                call.phase != CallPhase.CONNECTING -> ringSubtitle(call, t)
+                call.isP2p -> t("call.connecting")
+                else -> t("call.connectingToRoom")
+            },
+            call = call,
+            icons = icons,
+            onCancel = { CallService.hangUp(client) }
+        )
     }
 }
 
-/** `m:ss`, or `h:mm:ss` from an hour on. */
-internal fun formatCallDuration(totalSeconds: Long): String {
-    val safe = totalSeconds.coerceAtLeast(0L)
-    val hours = safe / 3600
-    val minutes = (safe % 3600) / 60
-    val seconds = safe % 60
-    return if (hours > 0) "%d:%02d:%02d".format(hours, minutes, seconds) else "%d:%02d".format(minutes, seconds)
-}
-
-private fun incomingTitle(call: CallState): String =
-    "Incoming ${if (call.isGroup) "group " else ""}${if (call.kind == CallKind.AUDIO) "audio" else "video"} call"
-
-private fun isNoAnswer(call: CallState): Boolean =
-    call.phase == CallPhase.ERROR && call.error == CallService.NO_ANSWER_MESSAGE
-
-/** Web `ringingSubtitle`: "<person> is calling in <room>" for a group ring once both are known. */
-internal fun ringSubtitle(call: CallState): String {
-    val noun = if (call.kind == CallKind.AUDIO) "Audio call" else "Video call"
-    val label = if (call.isGroup) "Group ${noun.lowercase()}" else noun
+/** "<person> is calling in <room>" for a group ring once both are known, else the kind of call. */
+internal fun ringSubtitle(call: CallState, t: ChatTranslator): String {
     val caller = call.callerName.orEmpty()
     val room = call.roomName.orEmpty()
-    return if (call.direction == CallDirection.INCOMING && call.isGroup && caller.isNotBlank() && room.isNotBlank()) {
-        "$caller is calling in $room"
-    } else {
-        label
+    if (call.direction == CallDirection.INCOMING && call.isGroup && caller.isNotBlank() && room.isNotBlank()) {
+        return t("call.callingIn", mapOf("caller" to caller, "room" to room))
     }
+    val audio = call.kind == CallKind.AUDIO
+    return t(
+        when {
+            call.isGroup -> if (audio) "call.groupAudioCall" else "call.groupVideoCall"
+            else -> if (audio) "call.audioCall" else "call.videoCall"
+        }
+    )
 }
 
 @Composable
 private fun RingCard(
     title: String,
     subtitle: String,
-    name: String?,
-    kind: CallKind,
-    incoming: Boolean,
-    errorMessage: String?,
-    onAccept: (() -> Unit)?,
-    onDecline: (() -> Unit)?,
-    onCancel: (() -> Unit)?,
-    onDismiss: (() -> Unit)?
+    call: CallState,
+    icons: VideoCallIcons?,
+    errorMessage: String? = null,
+    onAccept: (() -> Unit)? = null,
+    onDecline: (() -> Unit)? = null,
+    onCancel: (() -> Unit)? = null,
+    onDismiss: (() -> Unit)? = null
 ) {
+    val t = rememberChatTranslator()
+    val palette = chatPalette()
+    val incoming = onAccept != null
+    val name = call.roomName?.takeIf { it.isNotBlank() } ?: t(if (incoming) "call.incomingNeutral" else "call.title")
+    val kindIcon = if (call.kind == CallKind.AUDIO) ChatIcons.AudioCall else ChatIcons.VideoCall
     Column(
         modifier = Modifier
             .padding(horizontal = 16.dp)
             .widthIn(max = 420.dp)
             .fillMaxWidth()
             .clip(RoundedCornerShape(24.dp))
-            .background(MaterialTheme.colorScheme.surface)
+            .background(palette.surface)
             .padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(24.dp)
     ) {
-        Text(
-            text = title,
-            fontSize = 14.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Text(title, fontSize = 14.sp, letterSpacing = 0.2.sp, color = palette.textSecondary)
 
-        CallAvatar(name = name.orEmpty().ifBlank { if (incoming) "Incoming call" else "Call" }, size = 120.dp)
+        Box(Modifier.size(160.dp), contentAlignment = Alignment.Center) {
+            if (onDismiss == null) {
+                PulseRing(palette.primary.copy(alpha = 0.45f), 0)
+                PulseRing(palette.primary.copy(alpha = 0.3f), 900)
+            }
+            ChatAvatar(name = name, imageUrl = null, size = 120.dp)
+        }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(4.dp)) {
-            Text(
-                text = name?.takeIf { it.isNotBlank() } ?: if (incoming) "Incoming call" else "Call",
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Normal,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Text(name, fontSize = 24.sp, color = palette.text, textAlign = TextAlign.Center)
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Icon(
-                    imageVector = if (kind == CallKind.AUDIO) Icons.Filled.Call else Icons.Filled.Videocam,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Text(
-                    text = subtitle,
-                    fontSize = 14.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                Icon(kindIcon, contentDescription = null, tint = palette.textSecondary, modifier = Modifier.size(16.dp))
+                Text(subtitle, fontSize = 14.sp, color = palette.textSecondary)
             }
         }
 
         if (!errorMessage.isNullOrBlank()) {
+            val shape = RoundedCornerShape(12.dp)
             Text(
                 text = errorMessage,
-                color = DANGER,
+                color = CallDanger,
                 fontSize = 14.sp,
+                textAlign = TextAlign.Center,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(DANGER.copy(alpha = 0.08f))
-                    .padding(12.dp)
+                    .clip(shape)
+                    .background(CallDanger.copy(alpha = 0.06f))
+                    .border(1.dp, CallDanger.copy(alpha = 0.18f), shape)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
             )
         }
 
-        if (incoming) {
+        if (onAccept != null) {
             Row(horizontalArrangement = Arrangement.spacedBy(24.dp), verticalAlignment = Alignment.CenterVertically) {
-                ControlCircle(
-                    icon = Icons.Filled.CallEnd,
-                    description = "Decline call",
-                    background = DANGER,
-                    onClick = { onDecline?.invoke() }
-                )
-                ControlCircle(
-                    icon = if (kind == CallKind.AUDIO) Icons.Filled.Call else Icons.Filled.Videocam,
-                    description = "Accept call",
-                    background = ACCEPT,
-                    onClick = { onAccept?.invoke() }
-                )
+                ControlCircle(ChatIcons.CallHangUp, t("call.action.decline"), CallDanger, { onDecline?.invoke() }, custom = icons?.decline)
+                ControlCircle(kindIcon, t("call.action.accept"), CallAccept, onAccept, custom = icons?.accept)
             }
         }
         if (onCancel != null) {
-            ControlCircle(
-                icon = Icons.Filled.CallEnd,
-                description = "Cancel call",
-                background = DANGER,
-                onClick = onCancel
-            )
+            ControlCircle(ChatIcons.CallHangUp, t("call.action.cancel"), CallDanger, onCancel, custom = icons?.hangup)
         }
         if (onDismiss != null) {
-            Button(onClick = onDismiss) {
-                Text("Dismiss")
+            Box(
+                modifier = Modifier
+                    .widthIn(min = 120.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(palette.primary)
+                    .clickable(role = Role.Button, onClick = onDismiss)
+                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(t("call.action.dismiss"), color = palette.textOnPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
             }
         }
     }
 }
+
+/** One of the rings that spread from behind the avatar while a call rings. */
+@Composable
+private fun PulseRing(color: Color, delayMs: Int) {
+    val transition = rememberInfiniteTransition(label = "ring")
+    val progress by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            tween(1800, easing = CubicBezierEasing(0f, 0f, 0.58f, 1f)),
+            RepeatMode.Restart,
+            StartOffset(delayMs)
+        ),
+        label = "ring"
+    )
+    Box(
+        Modifier
+            .size(160.dp)
+            .graphicsLayer {
+                alpha = CallMorph.interpolate(progress, listOf(0f to 0.55f, 0.7f to 0f, 1f to 0f))
+                val scale = CallMorph.interpolate(progress, listOf(0f to 0.92f, 0.7f to 1.4f, 1f to 0.92f))
+                scaleX = scale
+                scaleY = scale
+            }
+            .border(2.dp, color, CircleShape)
+    )
+}
+
+/** Vibrates (0.7 s on, 0.9 s off) for as long as it is composed: the ring on screen. */
+@Composable
+private fun RingVibration() {
+    val context by rememberUpdatedState(LocalContext.current.applicationContext)
+    DisposableEffect(Unit) {
+        val vibrator = vibratorOf(context)
+        // Without the permission (a host may remove it) the call rings silently.
+        runCatching { vibrator?.vibrate(VibrationEffect.createWaveform(longArrayOf(0, 700, 900), 0)) }
+        onDispose { runCatching { vibrator?.cancel() } }
+    }
+}
+
+private fun vibratorOf(context: Context): Vibrator? =
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+    } else {
+        @Suppress("DEPRECATION")
+        context.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+    }

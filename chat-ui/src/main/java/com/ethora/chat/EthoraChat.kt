@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Arrangement
@@ -36,8 +37,6 @@ import com.ethora.chat.core.store.ChatConnectionStatus
 import com.ethora.chat.core.store.ChatEventDispatcher
 import com.ethora.chat.core.store.ConnectionStore
 import com.ethora.chat.core.store.MessageLoader
-import com.ethora.chat.core.store.MessageLoaderQueue
-import com.ethora.chat.core.store.MessagePriorityQueue
 import com.ethora.chat.core.store.PendingMediaSendQueue
 import com.ethora.chat.core.store.IncrementalHistoryLoader
 import com.ethora.chat.core.store.LogStore
@@ -103,6 +102,9 @@ fun Chat(
         return
     }
     PendingMediaSendQueue.initialize(context)
+    com.ethora.chat.core.store.ThemePreference.init(context)
+    com.ethora.chat.core.push.PushPreferenceStore.init(context)
+    remember { com.ethora.chat.core.service.AppVisibility.install(context) }
 
     // Set base URL and app token immediately (mirrors React: setBaseURL in LoginWrapper useEffect)
     // Must run before any API call - config values replace defaults project-wide
@@ -134,87 +136,29 @@ fun Chat(
         }
     }
 
-    LaunchedEffect(Unit) {
-        if (user == null && UserStore.currentUser.value == null) {
-            // 1) Load persisted user – show cached messages immediately with correct ownership
-            val persistedUser = withContext(Dispatchers.IO) {
-                UserStore.loadUserFromPersistence()
-            }
-            persistedUser?.let { u ->
-                UserStore.setUser(u)
-                ApiClient.setUserToken(u.token ?: "")
-                android.util.Log.d("EthoraChat", "✅ Loaded persisted user (${u.xmppUsername ?: u.id})")
-                return@LaunchedEffect
-            }
-            // Defer to EthoraChatBootstrap when it's enabled — it runs the
-            // same login path under a mutex + cooldown.
-            if (config.initBeforeLoad == true) {
-                return@LaunchedEffect
-            }
-            val storedJWTToken = localStorage.getJWTToken()
-            if (storedJWTToken != null) {
-                android.util.Log.d("EthoraChat", "🔐 Attempting JWT login with stored token...")
-                try {
-                    val loginResponse = withContext(Dispatchers.IO) {
-                        AuthAPIHelper.loginViaJWT(storedJWTToken)
-                    }
-                    loginResponse?.let { response ->
-                        UserStore.setUser(response)
-                        ApiClient.setUserToken(response.token)
-                        localStorage.saveJWTToken(storedJWTToken)
-                        TokenManager.startAutoRefresh()
-                        android.util.Log.d("EthoraChat", "✅ JWT login successful")
-                    } ?: run {
-                        localStorage.clearJWTToken()
-                        android.util.Log.w("EthoraChat", "⚠️ Stored JWT invalid, cleared")
-                    }
-                } catch (e: Exception) {
-                    android.util.Log.e("EthoraChat", "❌ JWT login failed", e)
-                    localStorage.clearJWTToken()
-                }
-            }
+    // Who is signed in, in the order the RN component uses: the `user` parameter, userLogin,
+    // customLogin, jwtLogin, the user in memory, the stored user. Data of another app or another
+    // account is dropped first. With initBeforeLoad the bootstrap does the same, so only a user
+    // given here is handled in that case.
+    var signInRetries by remember { mutableStateOf(0) }
+    // The sign-in form waits until the stored session had its chance.
+    var sessionChecked by remember { mutableStateOf(false) }
+    LaunchedEffect(user, config.userLogin, config.jwtLogin, config.customLogin?.enabled, config.appId, config.baseUrl, signInRetries) {
+        if (user == null && config.initBeforeLoad == true && signInRetries == 0) {
+            // Same storage read as the bootstrap's, only to know whether there is a session to wait for.
+            if (withContext(Dispatchers.IO) { UserStore.loadUserFromPersistence() } == null) sessionChecked = true
+            return@LaunchedEffect
         }
-    }
-    
-    // Initialize user - priority: direct user param > config.userLogin.user > JWT login > stored JWT > default login
-    LaunchedEffect(user, config.userLogin, config.jwtLogin, config.defaultLogin) {
-        val userLogin = config.userLogin
-        val jwtLogin = config.jwtLogin
-        
-        when {
-            // Direct user parameter (highest priority)
-            user != null -> {
-                UserStore.setUser(user)
-            }
-            // User login from config
-            userLogin?.enabled == true -> {
-                val loginUser = userLogin.user
-                if (loginUser != null) {
-                    UserStore.setUser(loginUser)
-                }
-            }
-            // JWT login — only when bootstrap isn't handling it (dedup).
-            jwtLogin?.enabled == true && config.initBeforeLoad != true -> {
-                val token = jwtLogin.token
-                if (token != null) {
-                    val loginResponse = withContext(Dispatchers.IO) {
-                        AuthAPIHelper.loginViaJWT(token)
-                    }
-                    loginResponse?.let { response ->
-                        UserStore.setUser(response)
-                        ApiClient.setUserToken(response.token)
-                        localStorage.saveJWTToken(token)
-                        TokenManager.startAutoRefresh()
-                        android.util.Log.d("EthoraChat", "✅ JWT login successful (config)")
-                    }
-                }
-            }
-            // Default login (if enabled)
-            config.defaultLogin == true -> {
-                // Default login logic would go here
-                // For now, we'll skip it as it requires email/password
-            }
+        try {
+            com.ethora.chat.core.service.ChatDataScope.ensure(config)
+            val resolved = com.ethora.chat.core.service.SessionResolver.start(config, user, localStorage)
+            if (resolved == null) android.util.Log.w("EthoraChat", "Nobody is signed in")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.e("EthoraChat", "Session start failed", e)
         }
+        sessionChecked = true
     }
     
     // Get current user from store
@@ -248,7 +192,6 @@ fun Chat(
         if (currentUser == null) return@LaunchedEffect
         if (didFetchRoomsFromApi) return@LaunchedEffect
 
-        didFetchRoomsFromApi = true
         try {
             RoomStore.setLoading(true)
 
@@ -267,9 +210,14 @@ fun Chat(
             // 2) Always refresh from API (chats/my)
             LogStore.info("EthoraChat", "Rooms sync start (GET /chats/my)", category = "api")
             val rooms = withContext(Dispatchers.IO) {
-                RoomsAPIHelper.getRooms()
+                com.ethora.chat.core.store.RoomsRetry.load(
+                    enabled = config.enableRoomsRetry?.enabled == true,
+                    wantedJid = normalizedSingleRoomJid,
+                    onPartial = { RoomStore.setRooms(it) }
+                ) { RoomsAPIHelper.getRooms() }
             }
             RoomStore.setRooms(rooms)
+            didFetchRoomsFromApi = true
             LogStore.success(
                 "EthoraChat",
                 "Rooms sync result count=${rooms.size}",
@@ -290,14 +238,35 @@ fun Chat(
         }
     }
     
+    // The look: the host's config with the server-published one laid over it, and the appearance
+    // picked in the settings before either.
+    val storedConfig by ChatStore.config.collectAsState()
+    val look = storedConfig ?: config
+    val pickedScheme by com.ethora.chat.core.store.ThemePreference.picked.collectAsState()
+    val scheme = com.ethora.chat.core.store.ThemePreference.effective(look, pickedScheme)
+    val darkTheme = resolveDarkTheme(scheme, null) ?: androidx.compose.foundation.isSystemInDarkTheme()
+    LaunchedEffect(scheme, darkTheme) {
+        config.eventHandlers?.onThemeChange?.invoke(scheme, darkTheme)
+    }
+
     ChatTheme(
-        darkTheme = resolveDarkTheme(config.colorScheme, config.forceDarkTheme)
-            ?: androidx.compose.foundation.isSystemInDarkTheme(),
-        colors = config.colors,
-        bubble = config.bubleMessage,
-        background = config.backgroundChat,
-        typography = config.typography
+        darkTheme = darkTheme,
+        colors = look.colors,
+        bubble = look.bubleMessage,
+        background = look.backgroundChat,
+        typography = look.typography
     ) {
+        if (config.defaultLogin == true && currentUser == null && sessionChecked) {
+            com.ethora.chat.ui.components.LoginForm(modifier)
+            com.ethora.chat.ui.components.ChatToastHost()
+            return@ChatTheme
+        }
+        val sessionExpired by com.ethora.chat.core.xmpp.SessionLoss.expired.collectAsState()
+        if (sessionExpired && currentUser == null) {
+            com.ethora.chat.ui.components.SessionExpiredCard(onRetry = { signInRetries++ }, modifier = modifier)
+            return@ChatTheme
+        }
+
         var hadSuccessfulConnection by remember(currentUser?.id) { mutableStateOf(false) }
 
         // Initialize XMPP client if user is available.
@@ -356,25 +325,6 @@ fun Chat(
                                 )
                                 ConnectionStore.setState(ChatConnectionStatus.ONLINE)
                                 ChatEventDispatcher.emit(ChatEvent.ConnectionChanged(state))
-                                // On genuine reconnects (not initial connect), fire a
-                                // delta catchup to grab whatever we missed while offline.
-                                // This path runs IN ADDITION to the LaunchedEffect-driven
-                                // initial preload — guarded by MessageLoader.isSynced so
-                                // the two don't double-fetch.
-                                if (MessageLoader.isSynced()) {
-                                    CoroutineScope(Dispatchers.IO).launch {
-                                        try {
-                                            delay(300)
-                                            MessageLoader.syncMessagesSince(
-                                                xmppClient = client,
-                                                batchSize = 5,
-                                                messagesPerRoom = 10
-                                            )
-                                        } catch (e: Exception) {
-                                            android.util.Log.e("EthoraChat", "reconnect delta sync failed", e)
-                                        }
-                                    }
-                                }
                             }
                             
                             override fun onXMPPClientDisconnected(client: XMPPClient) {
@@ -461,20 +411,6 @@ fun Chat(
                     )
                     ConnectionStore.setState(ChatConnectionStatus.ONLINE)
                     ChatEventDispatcher.emit(ChatEvent.ConnectionChanged(state))
-                    if (MessageLoader.isSynced()) {
-                        CoroutineScope(Dispatchers.IO).launch {
-                            try {
-                                delay(300)
-                                MessageLoader.syncMessagesSince(
-                                    xmppClient = client,
-                                    batchSize = 5,
-                                    messagesPerRoom = 10
-                                )
-                            } catch (e: Exception) {
-                                android.util.Log.e("EthoraChat", "reconnect delta sync failed", e)
-                            }
-                        }
-                    }
                 }
 
                 override fun onXMPPClientDisconnected(client: XMPPClient) {
@@ -562,16 +498,16 @@ fun Chat(
             val observer = LifecycleEventObserver { _, event ->
                 if (event == Lifecycle.Event.ON_START || event == Lifecycle.Event.ON_RESUME) {
                     xmppClient?.let { client ->
+                        client.resume()
                         client.resetReconnectAttempts("app foreground")
                         if (!client.isFullyConnected() && !client.checkConnecting()) {
-                            CoroutineScope(Dispatchers.IO).launch {
-                                ConnectionStore.setState(
-                                    status = ChatConnectionStatus.CONNECTING,
-                                    reason = "App foreground reconnect",
-                                    isRecovering = hadSuccessfulConnection
-                                )
-                                client.initializeClient()
-                            }
+                            ConnectionStore.setState(
+                                status = ChatConnectionStatus.CONNECTING,
+                                reason = "App foreground reconnect",
+                                isRecovering = hadSuccessfulConnection
+                            )
+                            // Debounced: nothing more happens when resume() has just started one.
+                            client.forceReconnect("app foreground")
                         }
                     }
                 }
@@ -582,21 +518,7 @@ fun Chat(
             }
         }
         
-        // Message loader queue (for background loading after initial load)
-        // Matches web: useMessageLoaderQueue hook
-        val messageLoaderQueue = remember(xmppClient) {
-            xmppClient?.let { MessageLoaderQueue(it) }
-        }
-
         val currentRoom by RoomStore.currentRoom.collectAsState()
-        
-        // Message priority queue (for prioritized loading)
-        // Matches web: useMessageQueue hook
-        val messagePriorityQueue = remember(xmppClient, currentRoom?.jid) {
-            xmppClient?.let { 
-                MessagePriorityQueue(it, currentRoom?.jid)
-            }
-        }
         
         // Subscribe to rooms so we recompose when they load (fix: LaunchedEffect was not re-running when rooms were set async)
         val rooms by RoomStore.rooms.collectAsState(initial = emptyList())
@@ -701,12 +623,6 @@ fun Chat(
                         messagesPerRoom = 30
                     )
                     
-                    messageLoaderQueue?.start()
-                    
-                    messagePriorityQueue?.let { queue ->
-                        queue.initialize(roomsList)
-                        queue.start()
-                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
@@ -718,8 +634,6 @@ fun Chat(
         DisposableEffect(xmppClient, bootstrappedClient) {
             onDispose {
                 android.util.Log.d("EthoraChat", "🧹 Disposing XMPP components")
-                messageLoaderQueue?.stop()
-                messagePriorityQueue?.stop()
                 val shouldDisconnectClient = ChatXMPPClientOwnership.shouldDisconnectOnDispose(xmppClient, bootstrappedClient)
                 if (shouldDisconnectClient) {
                     xmppClient?.disconnect()
@@ -758,6 +672,9 @@ fun Chat(
                 return@LaunchedEffect
             }
 
+            // Attachments left in the queue, whichever room they belong to.
+            com.ethora.chat.ui.components.PendingMediaSender.process(client)
+
             // 1. Private-store chatjson → per-room lastViewedTimestamp sync.
             try {
                 com.ethora.chat.core.store.InitBeforeLoadFlow.run(client)
@@ -782,8 +699,6 @@ fun Chat(
                     android.util.Log.d("EthoraChat", "Already synced → delta catchup only")
                     IncrementalHistoryLoader.updateMessagesTillLast(
                         xmppClient = client,
-                        batchSize = 2,
-                        messagesPerFetch = 20
                     )
                 }
             } catch (e: Exception) {
@@ -797,10 +712,17 @@ fun Chat(
         if (config.pushNotifications?.enabled == true) {
             // The push language follows the reader: a change re-registers the same token (web 31982f65).
             val readerChatLanguage by com.ethora.chat.core.store.ReaderLanguageStore.chatLanguage.collectAsState()
-            val pushLanguage = com.ethora.chat.core.push.PushRegistration.resolvePushLanguage(config, readerChatLanguage)
-            LaunchedEffect(fcmToken, currentUser?.walletAddress, pushLanguage) {
+            val readerUiLanguage by com.ethora.chat.core.store.ReaderLanguageStore.uiLanguage.collectAsState()
+            val pushLanguage = com.ethora.chat.core.push.PushRegistration.resolvePushLanguage(config, readerChatLanguage, readerUiLanguage)
+            // The switch in the settings: off releases this device, on registers it again.
+            val pushWanted by com.ethora.chat.core.push.PushPreferenceStore.enabled.collectAsState()
+            // The same token registered again with (or without) a key is a new registration.
+            val pushKey by PushNotificationManager.pushKey.collectAsState()
+            LaunchedEffect(fcmToken, pushKey, currentUser?.xmppUsername, pushLanguage, pushWanted) {
                 val token = fcmToken
-                if (token != null && currentUser != null) {
+                if (token != null && currentUser != null && !pushWanted) {
+                    withContext(Dispatchers.IO) { PushNotificationManager.releaseFromServer() }
+                } else if (token != null && currentUser != null) {
                     android.util.Log.d("EthoraChat", "🔔 Push: subscribing to backend (token=${token.take(10)}...)")
                     withContext(Dispatchers.IO) {
                         PushNotificationManager.subscribeToBackend(token)
@@ -835,6 +757,14 @@ fun Chat(
         LaunchedEffect(Unit) {
             com.ethora.chat.core.store.RoomRemoval.removed.collect { jid ->
                 if (selectedRoom?.jid == jid) selectedRoom = null
+            }
+        }
+
+        // Rooms asked for by a user profile shown inside another chat.
+        LaunchedEffect(Unit) {
+            com.ethora.chat.ui.components.RoomOpener.open.collect { room ->
+                RoomStore.setCurrentRoom(room)
+                selectedRoom = room
             }
         }
 
@@ -880,7 +810,7 @@ fun Chat(
         LaunchedEffect(pendingJid, rooms.size) {
             val jid = pendingJid
             if (jid != null && rooms.isNotEmpty()) {
-                val room = rooms.find { it.jid == jid }
+                val room = rooms.find { PushNotificationManager.isPendingRoom(it.jid) }
                 if (room != null) {
                     android.util.Log.d("EthoraChat", "Opening room from push notification: $jid")
                     RoomStore.setCurrentRoom(room)
@@ -942,33 +872,35 @@ fun Chat(
                     modifier = modifier
                 )
             } else {
-                Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                val t = com.ethora.chat.ui.i18n.rememberChatTranslator()
+                val palette = com.ethora.chat.ui.styling.chatPalette()
+                Box(modifier = modifier.fillMaxSize().background(palette.chatBackground), contentAlignment = Alignment.Center) {
                     val hasRequestedRoom = normalizedSingleRoomJid != null
                     when {
-                        !hasRequestedRoom -> Text("No room configured")
+                        !hasRequestedRoom -> Text(t("room.choose.hint"), color = palette.textSecondary)
                         roomPhase != RoomConnectionPhase.FAILED -> {
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                CircularProgressIndicator()
+                                CircularProgressIndicator(color = palette.primary)
                                 Text(
-                                    text = when (roomPhase) {
-                                        RoomConnectionPhase.CONNECTING_XMPP -> "Connecting to room..."
-                                        RoomConnectionPhase.LOADING_HISTORY -> "Loading messages..."
-                                        else -> "Loading room..."
-                                    }
+                                    text = t(
+                                        if (roomPhase == RoomConnectionPhase.CONNECTING_XMPP) "connection.connecting"
+                                        else "connection.updating"
+                                    ),
+                                    color = palette.textSecondary
                                 )
                             }
                         }
-                        else -> Text("Room unavailable or access denied")
+                        else -> Text(t("connection.errorBody"), color = palette.textSecondary)
                     }
                 }
             }
         } else {
             val closeSelectedRoom = {
                 selectedRoom?.let { room ->
-                    com.ethora.chat.core.store.RoomStore.setLastViewedTimestamp(room.jid, System.currentTimeMillis())
+                    com.ethora.chat.core.store.RoomStore.markRoomLeft(room.jid)
                 }
                 com.ethora.chat.core.store.RoomStore.setCurrentRoom(null)
                 selectedRoom = null
@@ -982,18 +914,20 @@ fun Chat(
                     onRoomClosed = closeSelectedRoom,
                     modifier = modifier
                 )
-            } else if (selectedRoom != null) {
-                ChatRoomView(
-                    room = selectedRoom!!,
-                    xmppClient = xmppClient,
-                    onBack = closeSelectedRoom,
-                    // A search hit in another chat opens that chat (message search).
-                    onOpenRoom = { room -> selectedRoom = room },
-                    modifier = modifier
-                )
             } else {
-                RoomListView(
-                    onRoomSelected = { room -> selectedRoom = room },
+                com.ethora.chat.ui.components.RoomStack(
+                    room = selectedRoom,
+                    onClose = closeSelectedRoom,
+                    list = { RoomListView(onRoomSelected = { room -> selectedRoom = room }) },
+                    content = { room, close ->
+                        ChatRoomView(
+                            room = room,
+                            xmppClient = xmppClient,
+                            onBack = close,
+                            // A search hit in another chat opens that chat (message search).
+                            onOpenRoom = { target -> selectedRoom = target }
+                        )
+                    },
                     modifier = modifier
                 )
             }
@@ -1003,7 +937,16 @@ fun Chat(
         // call rings on any screen. Renders nothing while idle or when calls are off.
         CallOverlayHost(videoCalls = config.videoCalls, xmppClient = xmppClient)
         com.ethora.chat.ui.call.booking.ScheduledCallPreJoinHost(xmppClient = xmppClient)
-        ChatToastHost()
+        val storeRoom by RoomStore.currentRoom.collectAsState()
+        com.ethora.chat.ui.notifications.MessageNotificationHost(
+            config = config.messageNotifications,
+            openRoomJid = selectedRoom?.jid ?: storeRoom?.jid,
+            onOpenRoom = { room ->
+                RoomStore.setCurrentRoom(room)
+                selectedRoom = room
+            }
+        )
+        com.ethora.chat.ui.components.ChatToastHost()
 
         // Own account suspended or archived (web F7): the notice replaces the chat, XMPP stays down.
         val accountBlocked by com.ethora.chat.core.store.AccountStatus.blocked.collectAsState()
@@ -1012,22 +955,6 @@ fun Chat(
             androidx.compose.material3.Surface(modifier = Modifier.fillMaxSize()) {
                 com.ethora.chat.ui.components.AccountBlockedNotice(info = info, onSignOut = null)
             }
-        }
-    }
-}
-
-/** Shows [com.ethora.chat.core.store.ChatToasts] raised by logic without a screen of its own. */
-@Composable
-private fun ChatToastHost() {
-    val context = androidx.compose.ui.platform.LocalContext.current
-    LaunchedEffect(Unit) {
-        com.ethora.chat.core.store.ChatToasts.events.collect { toast ->
-            val text = listOfNotNull(toast.title, toast.text).joinToString("\n")
-            android.widget.Toast.makeText(
-                context.applicationContext,
-                text,
-                if (toast.long) android.widget.Toast.LENGTH_LONG else android.widget.Toast.LENGTH_SHORT
-            ).show()
         }
     }
 }

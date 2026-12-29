@@ -16,7 +16,9 @@ object ChatI18n {
     const val DEFAULT_UI_LANGUAGE = "en"
 
     /** Base languages that ship a built-in caption table. */
-    val BUILTIN_LANGUAGES: List<String> = listOf("en", "fr", "es", "pt", "ht", "zh")
+    val BUILTIN_LANGUAGES: List<String> = listOf(
+        "en", "fr", "es", "pt", "ht", "zh", "ar", "id", "it", "ja", "ko", "tr", "uk", "vi"
+    )
 
     private val builtinCache = ConcurrentHashMap<String, Map<String, String>>()
 

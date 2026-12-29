@@ -28,5 +28,7 @@ data class ChatColors(
     /** Input bar fill. Mirrors web `colors.inputBackground`; `inputBarColor` wins when both are set. */
     val inputBackground: String? = null,
     /** Input text colour. Mirrors web `colors.colorInput`; `inputTextColor` wins when both are set. */
-    val colorInput: String? = null
+    val colorInput: String? = null,
+    /** One background for every initials avatar (RN `colors.avatar`). Null = a pastel picked by name. */
+    val avatar: String? = null
 )

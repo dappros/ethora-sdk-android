@@ -42,7 +42,14 @@ fun buildPlaceholderRoom(
  */
 fun mergeSingleRoomPlaceholder(room: Room, existing: Room?): Room {
     if (existing == null) return room
+    // The list may know a newer message than the server's preview (it arrived live).
+    val keepPreview = existing.lastMessage != null &&
+        (existing.lastMessageTimestamp ?: 0L) >= (room.lastMessageTimestamp ?: 0L)
     return room.copy(
+        lastMessage = if (keepPreview) existing.lastMessage else room.lastMessage,
+        lastMessageTimestamp = if (keepPreview) existing.lastMessageTimestamp else room.lastMessageTimestamp,
+        apiUnreadCount = room.apiUnreadCount ?: existing.apiUnreadCount,
+        apiUnreadSeededAt = room.apiUnreadSeededAt ?: existing.apiUnreadSeededAt,
         role = room.role ?: existing.role,
         // 0 means "no marker yet" (createRoomFromApi hardcodes 0 — the API
         // never carries real read markers), so it must fall through to the
@@ -63,6 +70,8 @@ fun mergeSingleRoomPlaceholder(room: Room, existing: Room?): Room {
         } else {
             existing.historyPreloadState
         },
+        e2ee = if (room.e2eeKnown) room.e2ee else room.e2ee || existing.e2ee,
+        e2eeKnown = room.e2eeKnown || existing.e2eeKnown,
         isPlaceholder = false,
         presenceReady = room.presenceReady || existing.presenceReady
     )

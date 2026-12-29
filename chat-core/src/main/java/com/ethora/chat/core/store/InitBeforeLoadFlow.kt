@@ -39,6 +39,7 @@ object InitBeforeLoadFlow {
     suspend fun run(xmppClient: XMPPClient) {
         val clientId = System.identityHashCode(xmppClient)
         if (lastCompletedForClient == clientId) return
+        if (xmppClient.lastReadDisabled()) return
         // Wait up to 5s for the socket to finish auth.
         if (!xmppClient.ensureConnected(5_000)) {
             Log.w(TAG, "XMPP not online — skipping initBeforeLoad")
@@ -61,6 +62,32 @@ object InitBeforeLoadFlow {
         Log.d(TAG, "initBeforeLoad merged ${serverStore.size} room timestamps")
     }
 
+    private val GAP_RETRY_DELAYS_MS = listOf(15_000L, 60_000L, 300_000L)
+
+    /**
+     * Runs on every connect, first and later ones: re-reads the cross-device read markers, and
+     * once the first history load is done pulls what each room missed while the stream was down.
+     */
+    suspend fun refreshOnOnline(xmppClient: XMPPClient) {
+        val serverStore = if (xmppClient.lastReadDisabled()) null else try {
+            xmppClient.getChatsPrivateStore()
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w(TAG, "Read marker refresh failed", e)
+            null
+        }
+        if (!serverStore.isNullOrEmpty()) mergeIntoRoomStore(serverStore)
+        if (!MessageLoader.isSynced()) return
+        IncrementalHistoryLoader.updateMessagesTillLast(xmppClient)
+        // A gap that stayed open is tried again without waiting for the next reconnect.
+        for (wait in GAP_RETRY_DELAYS_MS) {
+            if (!IncrementalHistoryLoader.hasOpenGaps() || !xmppClient.isFullyConnected()) return
+            kotlinx.coroutines.delay(wait)
+            IncrementalHistoryLoader.updateMessagesTillLast(xmppClient)
+        }
+    }
+
     /** Clear the once-per-client guard (called from logout). */
     fun reset() {
         lastCompletedForClient = 0
@@ -76,8 +103,11 @@ object InitBeforeLoadFlow {
             if (jid.isBlank()) return@forEach
             val incoming = TimestampUtils.getTimestampFromUnknown(rawTs)
             if (incoming <= 0L) return@forEach
+            // The open room keeps its "0 = being read" marker.
+            if (jid == RoomStore.currentRoom.value?.jid) return@forEach
             val local = RoomStore.getRoomByJid(jid)?.lastViewedTimestamp ?: 0L
-            if (local > 0L && incoming < local) return@forEach
+            val newestAcked = ReadMarkers.newestAcked(MessageStore.getMessagesForRoom(jid))
+            if (!ReadMarkers.shouldReplace(local, incoming, newestAcked)) return@forEach
             RoomStore.setLastViewedTimestamp(jid, incoming)
         }
     }

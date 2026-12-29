@@ -335,37 +335,39 @@ fun BlockUserDialog(peer: String, displayName: String, roomJidForReport: String?
     val t = rememberChatTranslator()
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    AlertDialog(
-        onDismissRequest = { if (!busy) onDismiss() },
-        title = { Text(t("modal.block.title")) },
-        text = { Text(t("modal.block.message")) },
-        confirmButton = {
-            TextButton(enabled = !busy, onClick = {
-                busy = true
-                scope.launch {
-                    val removed = com.ethora.chat.core.store.BlockedUsers.block(peer)
-                    busy = false
-                    if (removed == null) {
-                        com.ethora.chat.core.store.ChatToasts.showKey("toast.blockFailed", isError = true)
-                        return@launch
-                    }
-                    removed.forEach { com.ethora.chat.core.store.RoomRemoval.notifyRemoved(it) }
-                    val reportRoom = removed.firstOrNull() ?: roomJidForReport
-                    if (reportRoom != null) {
-                        runCatching {
-                            com.ethora.chat.core.networking.RoomManagementAPIHelper.reportRoom(
-                                chatName = reportRoom.substringBefore('@'),
-                                category = "other",
-                                text = "Blocked user: $displayName (${peer.substringBefore('@')})"
-                            )
-                        }
-                    }
-                    com.ethora.chat.core.store.ChatToasts.showKey("toast.blockedSuccess", long = true)
-                    onDismiss()
-                    onBlocked()
+    ChatConfirmDialog(
+        title = t("modal.block.title"),
+        message = t("modal.block.message"),
+        confirmText = t("action.block"),
+        danger = true,
+        busy = busy,
+        onConfirm = {
+            busy = true
+            scope.launch {
+                val removed = com.ethora.chat.core.store.BlockedUsers.block(peer)
+                busy = false
+                if (removed == null) {
+                    com.ethora.chat.core.store.ChatToasts.showKey("toast.blockFailed", isError = true)
+                    return@launch
                 }
-            }) { Text(t("action.block"), color = MaterialTheme.colorScheme.error) }
+                removed.forEach { com.ethora.chat.core.store.RoomRemoval.notifyRemoved(it) }
+                com.ethora.chat.core.store.ChatToasts.showKey("toast.blockedSuccess", long = true, isSuccess = true)
+                onDismiss()
+                onBlocked()
+                val reportRoom = removed.firstOrNull() ?: roomJidForReport ?: return@launch
+                // Best effort: the block itself is done. This screen may close with the removed
+                // chat, and the moderators must hear of it all the same.
+                kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                    runCatching {
+                        com.ethora.chat.core.networking.RoomManagementAPIHelper.reportRoom(
+                            chatName = reportRoom.substringBefore('@'),
+                            category = "other",
+                            text = "Blocked user: $displayName (${peer.substringBefore('@')})"
+                        )
+                    }
+                }
+            }
         },
-        dismissButton = { TextButton(enabled = !busy, onClick = onDismiss) { Text(t("action.cancel")) } }
+        onDismiss = onDismiss
     )
 }

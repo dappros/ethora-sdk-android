@@ -80,7 +80,11 @@ data class Message(
     /** Why a send failed, e.g. [FAILED_PEER_SUSPENDED] (no Retry then). */
     val failedReason: String? = null,
     /** A scheduled-call invite (`<data type="scheduledCall">`), rendered as a card. */
-    val scheduledCall: com.ethora.chat.core.call.booking.ScheduledCallMeta? = null
+    val scheduledCall: com.ethora.chat.core.call.booking.ScheduledCallMeta? = null,
+    /** The facts of a call-log row, so it is worded in the reader's language. Session only. */
+    val callLog: com.ethora.chat.core.call.CallLogMeta? = null,
+    /** Length of a voice message in seconds (web `<data duration>`). */
+    val duration: String? = null
 ) {
     companion object {
         const val FAILED_PEER_SUSPENDED = "peer-suspended"

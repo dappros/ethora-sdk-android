@@ -1,21 +1,10 @@
 package com.ethora.chat.ui.call
 
-import android.Manifest
-import android.content.pm.PackageManager
+import androidx.compose.foundation.layout.wrapContentSize
+import com.ethora.chat.core.call.CallService
+import com.ethora.chat.core.call.p2p.remoteEndNotice
+import com.ethora.chat.core.config.VideoCallIcons
 import android.util.Log
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -23,19 +12,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.core.content.ContextCompat
 import com.ethora.chat.core.call.CallDirection
 import com.ethora.chat.core.call.CallKind
 import com.ethora.chat.core.call.CallState
@@ -49,9 +29,7 @@ import com.ethora.chat.core.call.p2p.P2PRole
 import com.ethora.chat.core.call.p2p.P2PRuntime
 import com.ethora.chat.core.call.p2p.P2PSignalName
 import com.ethora.chat.core.call.p2p.P2PSnapshot
-import com.ethora.chat.core.call.p2p.P2PStatus
 import com.ethora.chat.core.networking.CallsAPIHelper
-import com.ethora.chat.core.xmpp.XMPPClient
 import io.livekit.android.renderer.TextureViewRenderer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -65,34 +43,24 @@ import livekit.org.webrtc.VideoTrack
  * flip and end controls. Port of web `P2PCallSession`.
  *
  * A refused camera does not fail the call: it continues without our video. A refused
- * microphone leaves the call muted. The controller outcome is reported through the callbacks
- * (run on the main thread).
+ * microphone leaves the call muted. The outcome goes straight to [CallService].
  */
 @Composable
-fun P2PSessionView(
+internal fun P2PSessionView(
     call: CallState,
     title: String,
     startWithCameraOn: Boolean,
     startWithMicOn: Boolean,
-    xmppClient: XMPPClient?,
-    onConnected: () -> Unit,
-    onRemoteEnd: (reason: String) -> Unit,
-    onFailed: (String) -> Unit,
+    icons: VideoCallIcons?,
     onMinimize: () -> Unit,
     onHangup: () -> Unit
 ) {
     val context = LocalContext.current
     val appContext = remember(context) { context.applicationContext }
-    val scope = rememberCoroutineScope()
     val isVideo = call.kind == CallKind.VIDEO
     val callId = call.callId.orEmpty()
     val role = if (call.direction == CallDirection.INCOMING) P2PRole.CALLEE else P2PRole.CALLER
     val key = "$callId:$role"
-
-    val currentOnConnected by rememberUpdatedState(onConnected)
-    val currentOnRemoteEnd by rememberUpdatedState(onRemoteEnd)
-    val currentOnFailed by rememberUpdatedState(onFailed)
-    val currentClient by rememberUpdatedState(xmppClient)
 
     val permissions = rememberCallPermissions(key, isVideo)
     var controller by remember(key) { mutableStateOf<P2PCallController?>(null) }
@@ -118,7 +86,7 @@ fun P2PSessionView(
                         CallsAPIHelper.fetchIceServers()
 
                     override fun sendSignal(signal: P2PSignalName, payload: P2PPayload) {
-                        P2PRuntime.sendSignal(currentClient, peer, callId, signal, payload)
+                        P2PRuntime.sendSignal(CallService.clientProvider?.invoke(), peer, callId, signal, payload)
                     }
 
                     override fun log(message: String, error: Throwable?) {
@@ -126,9 +94,16 @@ fun P2PSessionView(
                     }
                 },
                 events = P2PCallEvents(
-                    onConnected = { scope.launch { currentOnConnected() } },
-                    onRemoteEnd = { reason -> scope.launch { currentOnRemoteEnd(reason) } },
-                    onFailed = { message -> scope.launch { currentOnFailed(message) } }
+                    // On the call's own scope: the screen may be minimised when these arrive.
+                    onConnected = { CallUi.scope.launch { CallService.markConnected() } },
+                    onRemoteEnd = { reason ->
+                        CallUi.scope.launch {
+                            // A failure on the peer's side is shown; a normal hang up just closes the call.
+                            val notice = remoteEndNotice(reason)
+                            if (notice != null) CallService.reportError(notice) else CallService.hangUp(null)
+                        }
+                    },
+                    onFailed = { message -> CallUi.scope.launch { CallService.reportError(message) } }
                 )
             )
         }
@@ -141,105 +116,26 @@ fun P2PSessionView(
     val snap by snapshotFlow.collectAsState()
     val eglContext = active?.eglBase?.eglBaseContext
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0B1220))
-    ) {
-        if (isVideo && snap.remoteVideo != null && snap.remoteVideoLive && eglContext != null) {
+    OneToOneCallStage(
+        name = title,
+        isVideo = isVideo,
+        hasRemoteVideo = snap.remoteVideo != null && snap.remoteVideoLive && eglContext != null,
+        hasLocalVideo = snap.localVideo != null && eglContext != null,
+        icons = icons,
+        onMinimize = onMinimize,
+        onHangup = onHangup
+    ) { source, fit, modifier ->
+        val local = source == CallVideoSource.LOCAL
+        if (eglContext != null) {
             P2PVideoView(
-                track = snap.remoteVideo,
+                track = if (local) snap.localVideo else snap.remoteVideo,
                 eglContext = eglContext,
-                mirror = false,
-                modifier = Modifier.fillMaxSize()
-            )
-        } else {
-            Column(
-                modifier = Modifier.align(Alignment.Center),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                CallAvatar(name = title, size = 120.dp)
-                Text(
-                    text = title.ifBlank { "Call" },
-                    color = Color.White,
-                    fontSize = 22.sp,
-                    fontWeight = FontWeight.Normal
-                )
-                Text(
-                    text = statusLabel(snap, isVideo, role),
-                    color = Color.White.copy(alpha = 0.7f),
-                    fontSize = 14.sp
-                )
-            }
-        }
-
-        if (isVideo && snap.camEnabled && snap.localVideo != null && eglContext != null) {
-            P2PVideoView(
-                track = snap.localVideo,
-                eglContext = eglContext,
-                mirror = snap.frontCamera,
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .statusBarsPadding()
-                    .padding(12.dp)
-                    .size(width = 110.dp, height = 160.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                mirror = local && snap.frontCamera,
+                modifier = modifier,
+                fit = fit
             )
         }
-
-        snap.notice?.let { notice ->
-            Text(
-                text = notice,
-                color = Color.White,
-                fontSize = 13.sp,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 12.dp, start = 16.dp, end = 16.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(Color(0x99000000))
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-            )
-        }
-
-        MinimizeButton(
-            modifier = Modifier
-                .align(Alignment.TopStart)
-                .statusBarsPadding()
-                .padding(12.dp),
-            onClick = onMinimize
-        )
-
-        val router by CallAudioRoute.router.collectAsState()
-        val route = router?.selected?.collectAsState()?.value
-        val routes = router?.available?.collectAsState()?.value.orEmpty()
-        CallControlBar(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 24.dp),
-            isVideo = isVideo,
-            micOn = snap.micEnabled,
-            cameraOn = snap.camEnabled,
-            route = route,
-            showRouteButton = routes.size > 1,
-            onToggleMic = { active?.toggleMic() },
-            onToggleCamera = { active?.toggleCamera() },
-            onFlipCamera = { active?.switchCamera() },
-            onToggleRoute = { router?.toggle() },
-            onHangup = onHangup
-        )
     }
-}
-
-private fun statusLabel(snap: P2PSnapshot, isVideo: Boolean, role: P2PRole): String = when (snap.status) {
-    P2PStatus.PREPARING -> "Starting call"
-    P2PStatus.WAITING -> if (role == P2PRole.CALLER) "Calling" else "Connecting"
-    P2PStatus.CONNECTING -> "Connecting"
-    P2PStatus.RECONNECTING -> "Reconnecting"
-    P2PStatus.CONNECTED -> if (isVideo) "Waiting for video" else "In audio call"
-    P2PStatus.FAILED, P2PStatus.ENDED -> "Call ended"
 }
 
 /** Renders one WebRTC video track. The track is attached on entry and detached on change or exit. */
@@ -248,20 +144,25 @@ private fun P2PVideoView(
     track: VideoTrack?,
     eglContext: EglBase.Context,
     mirror: Boolean,
-    modifier: Modifier
+    modifier: Modifier,
+    fit: Boolean = false
 ) {
     var renderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
 
     AndroidView(
-        modifier = modifier,
+        modifier = if (fit) modifier.wrapContentSize() else modifier,
         factory = { ctx ->
             TextureViewRenderer(ctx).apply {
                 init(eglContext, null)
                 setMirror(mirror)
+                setScalingType(scalingOf(fit))
                 renderer = this
             }
         },
-        update = { view -> view.setMirror(mirror) }
+        update = { view ->
+            view.setMirror(mirror)
+            view.setScalingType(scalingOf(fit))
+        }
     )
 
     DisposableEffect(track, renderer) {

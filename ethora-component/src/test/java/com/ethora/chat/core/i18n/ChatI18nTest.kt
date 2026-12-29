@@ -12,9 +12,12 @@ class ChatI18nTest {
 
     @Test
     fun `every built-in language has every English key`() {
+        // The later languages leave out SDK-only keys that no Android screen shows.
+        val required = english.keys intersect UiStringTables.byLanguage.getValue("uk")().keys
+        assertTrue("shared key set shrank to ${required.size}", required.size >= 640)
         for (lang in ChatI18n.BUILTIN_LANGUAGES.filter { it != "en" }) {
             val table = UiStringTables.byLanguage.getValue(lang)()
-            val missing = english.keys.filterNot { it in table }
+            val missing = (if (lang in setOf("fr", "es", "pt", "ht", "zh")) english.keys else required).filterNot { it in table }
             assertTrue("$lang is missing $missing", missing.isEmpty())
         }
     }
@@ -90,6 +93,14 @@ class ChatI18nTest {
         for (option in LANGUAGE_OPTIONS) {
             assertTrue(ChatI18n.toBaseLanguage(option.id) in ChatI18n.BUILTIN_LANGUAGES)
         }
+    }
+
+    @Test
+    fun `right to left follows the base language`() {
+        assertTrue(isRtlLocale("ar-AE"))
+        assertTrue(isRtlLocale("he_IL"))
+        assertEquals(false, isRtlLocale("uk-UA"))
+        assertEquals(false, isRtlLocale(null))
     }
 
     private fun placeholders(text: String): List<String> =

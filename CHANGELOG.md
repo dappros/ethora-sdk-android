@@ -4,6 +4,32 @@ All notable changes to this package are documented here. For cross-SDK release n
 
 ---
 
+## [26.12.29] — JitPack `v1.0.45`
+
+The screens and the behaviour now follow `@ethora/chat-component-rn`.
+
+**Check when you upgrade**
+
+- **Logout button:** the settings screen shows it only with `logout.enabled = true`.
+- **Background:** the XMPP stream closes about a second after the last activity stops, so that pushes are delivered, and reopens on return. `xmppSettings.keepAliveInBackground = true` keeps it open.
+- **Captions:** text typed with a file is sent as the caption of the media message. `attachments.captionMode = "separate"` restores the old behaviour.
+- **Stored data:** rooms, messages and the session are dropped when `appId` or `baseUrl` changes.
+- **Calls:** `IncomingCallNotifier.takePendingAnswer()` is gone. Pass the launch intent to `EthoraChatSdk.handleLaunchIntent` from `onCreate` and `onNewIntent`. `CallForegroundService.start` takes only a context.
+- **Custom components:** `customSystemMessage` and `chatHeaderAdditional.element` are `@Composable` types.
+- **UI tests:** `create_room_button` is now inside the menu opened by `rooms_menu_button`.
+
+**Changes**
+
+- **New:** attach sheet with camera, recent photos, library and files; voice messages with a waveform (`enableAudio`); message status, retry and edit in the composer style of the React Native component.
+- **New:** chat and user profiles, settings (theme, push, languages, data), room swipe actions, media viewer, full emoji picker, in-app banner for new messages, 14 interface languages with right-to-left layout.
+- **New:** call screens, group grid, minimised call strip and scheduled-call cards; encrypted push (`registerPushToken(..., encrypted = true)`).
+- **Improved:** reconnecting never gives up and reacts to network changes; text sent offline waits up to 20 s; uploads continue after leaving the chat; tokens and the stored user are encrypted on the device.
+- **Fixed:** received attachments of encrypted rooms open; tapping an incoming-call notification no longer answers the call; read markers no longer mark everything as read.
+- **Fixed:** titles of link previews no longer show HTML entities such as `&amp;`.
+- **Build:** the old BouncyCastle (`bcprov-jdk15on`) that came through Smack is excluded: it clashed with `bcprov-jdk18on` and host apps failed with "Duplicate class".
+
+---
+
 ## [26.05.26] — JitPack `v1.0.42`
 
 - **New:** Dark-mode colour overrides across the host-facing theme API. `ChatColors` adds optional `primaryDark` / `secondaryDark`, plus new `headerColor` / `inputBarColor` / `inputTextColor` (with matching `*Dark` siblings) so the toolbar and input row can be tinted independently of Material `surface`. `MessageBubbleStyle` adds `backgroundMessageUserDark`, `backgroundMessageDark`, `colorUserDark`, `colorDark`. `BackgroundChatConfig` adds `colorDark` and `imageDark`. Every new field is nullable and defaults to "use the light value in dark mode", so existing hosts pass through unchanged.

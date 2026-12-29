@@ -97,11 +97,9 @@ class MessageBubbleTest {
                 sendFailed = true,
             )
         }
-        // sendFailed renders a "Sending failed. Tap to retry or
-        // delete." treatment per Message.kt:24-26 contract. If the
-        // SDK changes that copy, update the anchor here in lockstep.
+        // The copy is the `message.failedRetry` string.
         composeTestRule.onNodeWithText("never reached server", substring = true).assertIsDisplayed()
-        composeTestRule.onNodeWithText("Sending failed", substring = true).assertIsDisplayed()
+        composeTestRule.onNodeWithText("Failed — tap to retry", substring = true).assertIsDisplayed()
         composeTestRule.onNodeWithTag(MessageBubbleTestTags.STATUS_FAILED).assertIsDisplayed()
     }
 
@@ -168,13 +166,13 @@ class MessageBubbleTest {
         composeTestRule.onAllNodesWithTag(MessageBubbleTestTags.STATUS_SENDING).assertCountEquals(1)
         composeTestRule.onAllNodesWithTag(MessageBubbleTestTags.STATUS_SENT).assertCountEquals(1)
         composeTestRule.onAllNodesWithTag(MessageBubbleTestTags.STATUS_FAILED).assertCountEquals(1)
-        // The "Sending failed" copy belongs only to the failed bubble,
+        // The failure copy belongs only to the failed bubble,
         // even though that bubble is rendered with the default
         // showTimestamp value as the OTHER bubbles. (Prior to the fix the
         // copy was gated on `showTimestamp` set by ChatRoomView to
         // `isLastInGroup`, so a failed bubble in the middle of a same-
         // sender run would have its failure text suppressed.)
-        composeTestRule.onAllNodesWithText("Sending failed", substring = true).assertCountEquals(1)
+        composeTestRule.onAllNodesWithText("Failed — tap to retry", substring = true).assertCountEquals(1)
     }
 
     @Test

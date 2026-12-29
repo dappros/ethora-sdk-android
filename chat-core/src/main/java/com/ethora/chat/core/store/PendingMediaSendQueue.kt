@@ -92,7 +92,10 @@ data class PendingMediaFile(
     val mimeType: String,
     val uploaded: PendingMediaUploadPayload? = null,
     /** Key material of the sealed upload (encrypted rooms); it rides in the OMEMO body, never in `<data>`. */
-    val sealedKey: String? = null
+    val sealedKey: String? = null,
+    /** Voice message: seconds and bars measured while recording; they win over the upload response. */
+    val duration: String? = null,
+    val waveForm: String? = null
 )
 
 data class PendingMediaSend(
@@ -133,8 +136,16 @@ data class PendingMediaSend(
      * queued before multi-attach, which describe their single file with the fields
      * above. The fields above always describe the first file.
      */
-    val files: List<PendingMediaFile>? = null
+    val files: List<PendingMediaFile>? = null,
+    /** A thread reply that is not shown in the chat itself ("Also send to" is off). */
+    val threadOnly: Boolean = false,
+    /** The room was end-to-end encrypted when this was queued; null when that was not known. */
+    val e2ee: Boolean? = null
 ) {
+    /** `isReply` and `showInChannel` of the text that follows the media (a separate caption). */
+    val isReply: Boolean get() = replyToMessageId != null
+    val replyShownInChannel: Boolean get() = isReply && !threadOnly
+
     companion object {
         const val MAX_RETRY_ATTEMPTS = 3
     }
@@ -234,6 +245,7 @@ object PendingMediaSendQueue {
     fun initialize(context: Context) {
         synchronized(lock) {
             val appContext = context.applicationContext
+            com.ethora.chat.core.e2ee.SealedFiles.init(appContext)
             val nextPrefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             if (prefs === nextPrefs) {
                 Log.d(TAG, "↻ Pending media send queue already initialized")
@@ -351,6 +363,8 @@ object PendingMediaSendQueue {
                         runCatching { File(file.localFilePath).delete() }
                     }
                 }
+                // Decrypted attachments belong to the account as well.
+                com.ethora.chat.core.e2ee.SealedFiles.clear()
             }
             replaceAllLocked(emptyList())
         }

@@ -1,5 +1,6 @@
 package com.ethora.chat.core.config
 
+import androidx.compose.runtime.Composable
 import com.ethora.chat.core.models.Message
 
 /**
@@ -50,8 +51,21 @@ data class MessageNotificationParams(
     val senderName: String
 )
 
+/** One toast as a host [MessageNotificationConfig.customComponent] sees it. */
+data class MessageNotificationProps(
+    val id: String,
+    val params: MessageNotificationParams,
+    val timestamp: Long,
+    val durationMs: Long,
+    val onClose: () -> Unit,
+    /** Opens the room (or runs [MessageNotificationConfig.onClick]). */
+    val onNavigateToMessage: () -> Unit
+)
+
 /**
- * Message notification configuration
+ * In-app notifications for a live message in a chat that is not open (RN `inAppNotifications`).
+ * Off unless [enabled] is true. By default one banner slides in from the top for 4 s; an explicit
+ * [position] or [customComponent] switches to stacked toasts ([maxNotifications], 3, for 30 s).
  */
 data class MessageNotificationConfig(
     val enabled: Boolean? = null,
@@ -59,5 +73,6 @@ data class MessageNotificationConfig(
     val position: NotificationPosition? = null,
     val maxNotifications: Int? = null,
     val duration: Long? = null, // in milliseconds
-    val onClick: ((MessageNotificationParams) -> Unit)? = null
+    val onClick: ((MessageNotificationParams) -> Unit)? = null,
+    val customComponent: (@Composable (MessageNotificationProps) -> Unit)? = null
 )

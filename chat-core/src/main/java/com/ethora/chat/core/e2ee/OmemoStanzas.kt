@@ -9,6 +9,20 @@ package com.ethora.chat.core.e2ee
 object OmemoStanzas {
     private const val MAX_DEPTH = 4
 
+    /** Stored bodies of messages this device cannot read. The chat words them by [placeholderKey]. */
+    private const val OTHER_DEVICE_BODY = "Encrypted for another device"
+    private const val UNDECRYPTABLE_BODY = "Could not decrypt this message"
+
+    /** Caption key when [message] of an encrypted room is one of those placeholders, else null. */
+    fun placeholderKey(message: com.ethora.chat.core.models.Message): String? {
+        val key = when (message.body) {
+            OTHER_DEVICE_BODY -> "e2ee.otherDevice"
+            UNDECRYPTABLE_BODY -> "e2ee.undecryptable"
+            else -> return null
+        }
+        return key.takeIf { E2eeRuntime.isE2eeRoom(message.roomJid) }
+    }
+
     /** Finds the <message> that carries <encrypted>, through mucsub and MAM wrappers. */
     fun encryptedCarrier(stanza: XmlElement, depth: Int = 0): XmlElement? {
         if (depth > MAX_DEPTH) return null
@@ -90,11 +104,7 @@ object OmemoStanzas {
     }
 
     private fun placeholderBody(error: String?): XmlElement {
-        val text = if (error == "omemo_not_encrypted_for_this_device") {
-            "Encrypted for another device"
-        } else {
-            "Could not decrypt this message"
-        }
+        val text = if (error == "omemo_not_encrypted_for_this_device") OTHER_DEVICE_BODY else UNDECRYPTABLE_BODY
         return XmlElement("body").add(text)
     }
 }

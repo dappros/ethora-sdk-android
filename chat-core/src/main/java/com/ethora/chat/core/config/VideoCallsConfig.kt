@@ -1,5 +1,7 @@
 package com.ethora.chat.core.config
 
+import androidx.compose.runtime.Composable
+
 /**
  * 1:1 audio and video calls on LiveKit. Mirrors web `config.videoCalls`
  * (ethora-chat-component `VideoCallsConfig`) so an Android user can call a
@@ -19,5 +21,18 @@ data class VideoCallsConfig(
     /** Start a video call with the camera already on. Default true. */
     val startWithCameraOn: Boolean = true,
     /** Start a call with the microphone already on. Default true. */
-    val startWithMicOn: Boolean = true
+    val startWithMicOn: Boolean = true,
+    /** Replaces the SDK's call glyphs. Each null keeps the built-in one. */
+    val icons: VideoCallIcons? = null
+)
+
+/** Host glyphs of the call buttons (RN `VideoCallIcons`); drawn as they are, inside the round button. */
+data class VideoCallIcons(
+    val micOn: (@Composable () -> Unit)? = null,
+    val micOff: (@Composable () -> Unit)? = null,
+    val cameraOn: (@Composable () -> Unit)? = null,
+    val cameraOff: (@Composable () -> Unit)? = null,
+    val hangup: (@Composable () -> Unit)? = null,
+    val accept: (@Composable () -> Unit)? = null,
+    val decline: (@Composable () -> Unit)? = null
 )

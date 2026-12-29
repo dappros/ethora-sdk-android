@@ -9,6 +9,7 @@ import com.ethora.chat.core.xmpp.ReactionStanza
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Date
 
@@ -31,6 +32,8 @@ class PushInstallRulesTest {
         assertEquals("de", PushRegistration.resolvePushLanguage(ChatConfig(i18n = I18nConfig(locale = "de")), "fr"))
         assertEquals("fr", PushRegistration.resolvePushLanguage(null, " fr "))
         assertNull(PushRegistration.resolvePushLanguage(null, " "))
+        assertEquals("uk", PushRegistration.resolvePushLanguage(null, null, "uk"))
+        assertEquals("fr", PushRegistration.resolvePushLanguage(null, "fr", "uk"))
     }
 
     @Test
@@ -57,5 +60,17 @@ class PushInstallRulesTest {
         assertEquals("", e2ee["messageText"])
         val own = ReactionStanza.reactionData("me@h", "r@c", null, target.copy(user = User(id = "me", xmppUsername = "me")), emptyList(), listOf("👍"), "me", false)
         assertFalse(own.containsKey("push"))
+    }
+
+    @Test
+    fun `a tapped push opens its room, named in full or not`() {
+        assertEquals("room@conf.test", PushNotificationManager.normalizeRoomJid("room", "conf.test"))
+        assertEquals("room@conf.test", PushNotificationManager.normalizeRoomJid(" room@conf.test/nick ", "other"))
+        assertEquals("room", PushNotificationManager.normalizeRoomJid("room", null))
+        PushNotificationManager.setPendingNotificationJid("Room@conf.test")
+        assertTrue(PushNotificationManager.isPendingRoom("room@conf.test"))
+        assertFalse(PushNotificationManager.isPendingRoom("room2@conf.test"))
+        PushNotificationManager.clearPendingNotificationJid()
+        assertFalse(PushNotificationManager.isPendingRoom("room@conf.test"))
     }
 }

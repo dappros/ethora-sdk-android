@@ -57,8 +57,10 @@ data class CallState(
     /** STUN/TURN servers of a p2p call; empty means the session fetches them. */
     val iceServers: List<IceServerConfig> = emptyList(),
     val error: String? = null,
+    /** The error is "nobody answered": the card says so instead of "call failed". */
+    val noAnswer: Boolean = false,
     val startedAt: Long? = null,
-    /** Set once the call connects; used for the local "call ended" log duration. */
+    /** When both sides were in the call: the timer and the local "call ended" log count from here. */
     val connectedAt: Long? = null,
     /** Server ring deadline (epoch ms) for an outgoing call, from the create response or call-token. */
     val ringExpiresAt: Long? = null,
@@ -109,7 +111,8 @@ object CallStore {
         roomBareName: String?,
         kind: CallKind,
         peerXmppUsername: String?,
-        now: Long = System.currentTimeMillis()
+        now: Long = System.currentTimeMillis(),
+        isGroup: Boolean = false
     ) {
         _state.value = CallState(
             phase = CallPhase.REQUESTING,
@@ -119,6 +122,7 @@ object CallStore {
             roomName = roomName,
             roomBareName = roomBareName?.takeIf { it.isNotBlank() } ?: roomJid.substringBefore("@"),
             peerXmppUsername = peerXmppUsername?.takeIf { it.isNotBlank() },
+            isGroup = isGroup,
             startedAt = now
         )
     }
@@ -178,13 +182,14 @@ object CallStore {
     /**
      * Caller side: the create response says how the server carries the call. [startedAt] is the
      * dial it answers; returns false (and changes nothing) when that dial is no longer the
-     * current call (cancelled or replaced while the request was in flight).
+     * current call (cancelled or replaced while the request was in flight). A null [group] (the
+     * server did not say) keeps what the dial knew about its room.
      */
     fun setOutgoingRoute(
         startedAt: Long?,
         callId: String?,
         mode: String,
-        group: Boolean,
+        group: Boolean?,
         livekitUrl: String?,
         iceServers: List<IceServerConfig>,
         ringExpiresAt: Long? = null
@@ -199,7 +204,7 @@ object CallStore {
         _state.value = current.copy(
             callId = callId?.takeIf { it.isNotBlank() } ?: current.callId,
             mode = mode,
-            isGroup = group,
+            isGroup = group ?: current.isGroup,
             livekitUrl = livekitUrl?.takeIf { it.isNotBlank() } ?: current.livekitUrl,
             iceServers = iceServers,
             ringExpiresAt = if (current.phase != CallPhase.ERROR) ringExpiresAt ?: current.ringExpiresAt else current.ringExpiresAt
@@ -258,19 +263,27 @@ object CallStore {
         _state.value = current.copy(kind = kind)
     }
 
-    fun setCallError(message: String, now: Long = System.currentTimeMillis()) {
+    fun setCallError(message: String, now: Long = System.currentTimeMillis(), noAnswer: Boolean = false) {
         // The media session of a failed call is released with it.
         releaseSessions()
         val current = _state.value
         _state.value = current.copy(
             phase = CallPhase.ERROR,
             error = message,
+            noAnswer = noAnswer,
             startedAt = current.startedAt ?: now
         )
     }
 
+    /** Our side of the session is up, the other one may still be missing: the timer does not run yet. */
+    fun markSessionUp() {
+        val current = _state.value
+        if (current.phase != CallPhase.CONNECTING) return
+        _state.value = current.copy(phase = CallPhase.IN_CALL, error = null)
+    }
+
     /**
-     * The LiveKit session is up. The connect moment is anchored once so a
+     * Both sides are in the call since [now]. The connect moment is anchored once so a
      * mid-call reconnect does not reset the duration of the call log.
      */
     fun markInCall(now: Long = System.currentTimeMillis()) {

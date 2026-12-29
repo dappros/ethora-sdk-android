@@ -71,10 +71,9 @@ object ChatLifecycleService {
         // keeps the existing marker if there's nothing newer). See
         // `RoomStore.resolveReadMarkerOnLeave` for the host-side unread-
         // preview rationale.
-        val ts = RoomStore.resolveReadMarkerOnLeave(room.jid)
         lastActiveRoomJid = room.jid
         isPaused = true
-        RoomStore.setLastViewedTimestamp(room.jid, ts)
+        val ts = RoomStore.markRoomLeft(room.jid)
         RoomStore.setCurrentRoom(null)
         // Safety net: re-run `updateUnreadCount` for every room from the
         // current `MessageStore` state. Closes the failure mode where a

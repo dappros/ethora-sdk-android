@@ -90,15 +90,20 @@ object ThreadSupport {
         return parseMessageReference(message.mainMessage)?.id?.takeIf { it.isNotBlank() }
     }
 
-    /** Web main list filter: channel messages, system banners, and anything that is not a thread reply. */
+    /**
+     * Main list filter: channel messages, system banners, and anything that is not a thread reply.
+     * Deleted messages are dropped (RN `MessageList`).
+     */
     fun isMainListMessage(message: Message): Boolean =
-        message.isSystemMessage == "true" ||
-            message.showInChannel == "true" ||
-            ((message.isReply != true) && message.mainMessage.isNullOrBlank())
+        message.isDeleted != true && (
+            message.isSystemMessage == "true" ||
+                message.showInChannel == "true" ||
+                ((message.isReply != true) && message.mainMessage.isNullOrBlank())
+            )
 
     /** Web thread list filter: a reply (channel-shared or not) whose parent is [parentKey]. */
     fun isThreadReplyOf(message: Message, parentKey: String): Boolean =
-        message.isReply == true &&
+        message.isReply == true && message.isDeleted != true &&
             parseMessageReference(message.mainMessage)?.id == parentKey
 
     /** Visible parent key for a main-list message that opens a thread on tap. */

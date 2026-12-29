@@ -4,7 +4,10 @@ import com.ethora.chat.core.config.VideoCallsConfig
 import com.ethora.chat.core.models.Room
 import com.ethora.chat.core.models.RoomType
 import com.ethora.chat.core.networking.CallsAPIHelper
+import com.ethora.chat.core.store.ChatStore
+import com.ethora.chat.core.store.ChatToasts
 import com.ethora.chat.core.store.MessageStore
+import com.ethora.chat.core.store.RoomStore
 import com.ethora.chat.core.store.UserStore
 import com.ethora.chat.core.xmpp.XMPPClient
 import kotlinx.coroutines.CoroutineScope
@@ -22,13 +25,14 @@ import kotlinx.coroutines.launch
  * CONNECTING or IN_CALL.
  */
 object CallService {
-    /** Web `CALL_NO_ANSWER_MESSAGE`: the overlay shows it as the status, not as a failure. */
-    const val NO_ANSWER_MESSAGE = "No answer"
-
     /** Poll step of the ring timers; deadlines can move when the server sends `expiresAt`. */
     private const val TIMER_STEP_MS = 1_000L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    /** The live XMPP client for actions that have none at hand (notification buttons). Set by the chat root. */
+    @Volatile
+    var clientProvider: (() -> XMPPClient?)? = null
 
     /**
      * Whether a call can start in [room] (web `canCall` and `isRoomAllowed`): calls enabled,
@@ -93,7 +97,8 @@ object CallService {
             roomName = CallStanzas.sanitizeCallName(dialName).takeIf { it.isNotEmpty() },
             roomBareName = chatName,
             kind = kind,
-            peerXmppUsername = peerXmpp
+            peerXmppUsername = peerXmpp,
+            isGroup = isGroupRoom
         )
         scheduleNoAnswerTimeout(CallStore.snapshot().startedAt)
 
@@ -115,10 +120,59 @@ object CallService {
                 val result = CallsAPIHelper.createChatCall(chatName, kind)
                 applyCreateResult(startedAt, result, chatName, peerXmpp, client)
             } catch (e: Exception) {
-                CallStore.setCallError(e.message ?: "Failed to create call")
+                CallStore.setCallError(e.message ?: ChatToasts.tr("call.error.connectFailed"))
             }
         }
         return true
+    }
+
+    /** What became of a request to call a room (RN `StartRoomCallOutcome`). */
+    enum class StartOutcome { STARTED, ANSWERED, BUSY, DISABLED, NO_ROOM, FAILED }
+
+    /**
+     * Starts the call of a room from outside its header (scheduled call Join, profile buttons).
+     * When that very room is already ringing us, joining means answering it.
+     */
+    fun startRoomCall(
+        roomJidOrName: String,
+        kind: CallKind,
+        client: XMPPClient? = null,
+        config: VideoCallsConfig? = ChatStore.getConfig()?.videoCalls
+    ): StartOutcome {
+        if (config?.enabled != true) return StartOutcome.DISABLED
+        val chatName = roomJidOrName.substringBefore("@").trim()
+        if (chatName.isEmpty()) return StartOutcome.NO_ROOM
+        val call = CallStore.snapshot()
+        if (call.phase != CallPhase.IDLE) {
+            if (call.phase == CallPhase.RINGING_INCOMING && call.roomBareName == chatName) {
+                acceptIncoming()
+                return StartOutcome.ANSWERED
+            }
+            return StartOutcome.BUSY
+        }
+        val room = RoomStore.rooms.value.firstOrNull { it.jid.substringBefore("@") == chatName }
+            ?: return StartOutcome.NO_ROOM
+        val started = placeCall(room, kind, client ?: clientProvider?.invoke(), config)
+        return if (started) StartOutcome.STARTED else StartOutcome.FAILED
+    }
+
+    /**
+     * Call buttons of a user profile: calls the 1:1 room [roomJid]. A call that cannot start is
+     * explained with a toast; returns true when it started (or was answered).
+     */
+    fun startCallFromProfile(roomJid: String, video: Boolean): Boolean =
+        reportStart(startRoomCall(roomJid, if (video) CallKind.VIDEO else CallKind.AUDIO))
+
+    /** Toast for a [StartOutcome] that did not lead to a call (RN `JOIN_ERRORS`). */
+    fun reportStart(outcome: StartOutcome): Boolean {
+        val key = when (outcome) {
+            StartOutcome.STARTED, StartOutcome.ANSWERED -> return true
+            StartOutcome.BUSY -> "booking.error.busy"
+            StartOutcome.DISABLED -> "booking.error.callsOff"
+            StartOutcome.NO_ROOM, StartOutcome.FAILED -> "booking.error.joinFailed"
+        }
+        ChatToasts.showKey(key, isError = true)
+        return false
     }
 
     /**
@@ -137,7 +191,7 @@ object CallService {
             startedAt = startedAt,
             callId = result.callId,
             mode = result.mode,
-            group = result.group ?: false,
+            group = result.group,
             livekitUrl = result.livekitUrl,
             iceServers = result.iceServers,
             ringExpiresAt = result.expiresAt
@@ -189,10 +243,15 @@ object CallService {
         CallStore.reset()
     }
 
-    /** The call connected (LiveKit joined, or the p2p media is flowing). */
-    fun markConnected() {
+    /** We joined the LiveKit room; the other side may not be there yet. */
+    fun markSessionUp() = CallStore.markSessionUp()
+
+    /** Both sides are in since [anchorAt] (LiveKit peer joined, or the p2p media is flowing). */
+    fun markConnected(anchorAt: Long = System.currentTimeMillis()) {
         val snap = CallStore.snapshot()
-        CallStore.markInCall()
+        if (snap.phase != CallPhase.CONNECTING && snap.phase != CallPhase.IN_CALL && snap.phase != CallPhase.REQUESTING) return
+        if (snap.connectedAt != null) return
+        CallStore.markInCall(anchorAt)
         // A p2p call has no LiveKit webhook: the clients start the server-side call timer.
         if (snap.isP2p) CallsAPIHelper.reportCallState(CallsAPIHelper.CallStateReport.CONNECTED, snap.callId)
     }
@@ -231,7 +290,7 @@ object CallService {
                 val now = System.currentTimeMillis()
                 val deadline = CallTiming.outgoingResultDeadline(snap.ringExpiresAt, startedAt)
                 if (now >= deadline) {
-                    CallStore.setCallError(NO_ANSWER_MESSAGE)
+                    CallStore.setCallError(ChatToasts.tr("call.noAnswer"), noAnswer = true)
                     return@launch
                 }
                 delay(minOf(deadline - now, TIMER_STEP_MS))
@@ -269,11 +328,11 @@ object CallService {
 
     private fun sendStateSignal(client: XMPPClient?, state: String, snap: CallState) {
         val peer = snap.peerXmppUsername?.takeIf { it.isNotBlank() } ?: return
-        if (client == null) return
+        val connected = client ?: clientProvider?.invoke() ?: return
         val room = snap.roomBareName?.takeIf { it.isNotBlank() }
             ?: snap.roomJid.orEmpty().substringBefore("@")
         sendDirect(
-            client = client,
+            client = connected,
             peer = peer,
             idPrefix = "call-state",
             dataXml = CallStanzas.stateData(state, snap.callId, room)
@@ -300,7 +359,8 @@ object CallService {
             direction = snap.direction ?: CallDirection.OUTGOING,
             durationMs = durationMs,
             roomJid = roomJid,
-            selfXmppUsername = selfXmppUsername
+            selfXmppUsername = selfXmppUsername,
+            kind = snap.kind
         )
         MessageStore.addMessage(roomJid, log)
     }

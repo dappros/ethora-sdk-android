@@ -1,5 +1,11 @@
 package com.ethora.chat.ui.call
 
+import com.ethora.chat.core.call.CallAnchor
+import com.ethora.chat.core.call.p2p.describeMediaError
+import com.ethora.chat.core.store.ChatToasts
+import io.livekit.android.room.participant.VideoTrackPublishDefaults
+import io.livekit.android.room.track.LocalVideoTrackOptions
+import io.livekit.android.room.track.VideoPreset169
 import android.content.Context
 import com.ethora.chat.core.call.CallService
 import com.ethora.chat.core.call.CallStore
@@ -43,7 +49,8 @@ data class LiveKitCallSnapshot(
     val videoById: Map<String, VideoTrack> = emptyMap(),
     /** The first remote camera, for the 1:1 layout. */
     val remoteVideo: VideoTrack? = null,
-    val localVideo: VideoTrack? = null
+    val localVideo: VideoTrack? = null,
+    val media: CallMediaSnapshot = CallMediaSnapshot()
 )
 
 /**
@@ -67,7 +74,16 @@ class LiveKitCallSession(
     val eglBase: EglBase = EglBase.create()
     val room: Room = LiveKit.create(
         appContext,
-        RoomOptions(),
+        // Phones: a 720p capture sent in two extra layers, and only what is on screen is received.
+        RoomOptions(
+            adaptiveStream = true,
+            dynacast = true,
+            videoTrackCaptureDefaults = LocalVideoTrackOptions(captureParams = VideoPreset169.H720.capture),
+            videoTrackPublishDefaults = VideoTrackPublishDefaults(
+                simulcast = true,
+                simulcastLayers = listOf(VideoPreset169.H540, VideoPreset169.H216)
+            )
+        ),
         LiveKitOverrides(
             eglBase = eglBase,
             audioOptions = AudioOptions(audioHandler = NoAudioHandler())
@@ -83,6 +99,8 @@ class LiveKitCallSession(
     private var micOn = true
     private var cameraOn = false
     private var facing = CameraPosition.FRONT
+    private var reconnecting = false
+    private var deviceError: String? = null
 
     /** Connects and turns the allowed devices on. A refused device does not fail the call. */
     fun start(micAllowed: Boolean, cameraAllowed: Boolean, startWithMicOn: Boolean, startWithCameraOn: Boolean) {
@@ -97,27 +115,30 @@ class LiveKitCallSession(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                CallService.reportError(e.message ?: "Could not join the call")
+                CallService.reportError(ChatToasts.tr("call.error.connectFailed"))
                 return@launch
             }
             try {
                 room.localParticipant.setMicrophoneEnabled(micOn)
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 micOn = false
+                deviceError = describeMediaError(e)
             }
             if (isVideo) {
                 try {
                     room.localParticipant.setCameraEnabled(cameraOn)
                 } catch (e: CancellationException) {
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     cameraOn = false
+                    deviceError = describeMediaError(e)
                 }
             }
+            // Only our side is up; the timer starts when the other person is in (see publish).
+            CallService.markSessionUp()
             publish(connected = true)
-            CallService.markConnected()
         }
     }
 
@@ -131,9 +152,11 @@ class LiveKitCallSession(
                 }
             }
             is RoomEvent.Disconnected -> {
-                if (event.error != null) CallService.reportError("Call disconnected") else CallService.hangUp(clientProvider())
+                if (event.error != null) CallService.reportError(ChatToasts.tr("call.error.p2pConnectionLost")) else CallService.hangUp(clientProvider())
                 return
             }
+            is RoomEvent.Reconnecting -> reconnecting = true
+            is RoomEvent.Reconnected -> reconnecting = false
             else -> Unit
         }
         publish()
@@ -159,13 +182,18 @@ class LiveKitCallSession(
             if (video != null) videos[id] = video
             GroupTileInput(
                 id = id,
-                name = p.name?.takeIf { it.isNotBlank() } ?: p.identity?.value.orEmpty().ifBlank { if (p === local) "You" else "Participant" },
+                name = p.name?.takeIf { it.isNotBlank() } ?: p.identity?.value.orEmpty().ifBlank { ChatToasts.tr("call.participant.default") },
                 isLocal = p === local,
                 speaking = id in speaking || p.isSpeaking,
                 hasVideo = video != null,
                 micMuted = !p.isMicrophoneEnabled
             )
         }
+        if (connected) {
+            CallAnchor.anchor(isGroup, local.joinedAt, others.map { it.joinedAt }, System.currentTimeMillis())
+                ?.let { CallService.markConnected(it) }
+        }
+        val peer = others.firstOrNull()
         _snapshot.value = LiveKitCallSnapshot(
             connected = connected,
             micOn = micOn,
@@ -174,7 +202,17 @@ class LiveKitCallSession(
             participants = inputs,
             videoById = videos,
             remoteVideo = others.firstNotNullOfOrNull { cameraOf(it) },
-            localVideo = cameraOf(local)
+            localVideo = cameraOf(local),
+            media = CallMediaSnapshot(
+                connected = connected,
+                remoteJoined = peer != null,
+                remoteName = peer?.name?.takeIf { it.isNotBlank() && !isGroup },
+                remoteMicMuted = !isGroup && peer != null && !peer.isMicrophoneEnabled,
+                reconnecting = reconnecting,
+                micOn = micOn,
+                cameraOn = cameraOn,
+                deviceError = deviceError
+            )
         )
     }
 
@@ -187,8 +225,10 @@ class LiveKitCallSession(
                 publish()
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                // Device unavailable: keep the current state.
+            } catch (e: Exception) {
+                // Device unavailable: keep the current state and say why.
+                deviceError = describeMediaError(e)
+                publish()
             }
         }
     }
@@ -202,10 +242,17 @@ class LiveKitCallSession(
                 publish()
             } catch (e: CancellationException) {
                 throw e
-            } catch (_: Exception) {
-                // Camera unavailable: keep the current state.
+            } catch (e: Exception) {
+                // Camera unavailable: keep the current state and say why.
+                deviceError = describeMediaError(e)
+                publish()
             }
         }
+    }
+
+    fun dismissDeviceError() {
+        deviceError = null
+        publish()
     }
 
     fun flipCamera() {
@@ -244,6 +291,15 @@ object LiveKitRuntime {
     private val lock = Any()
     private var key: String? = null
     private var active: LiveKitCallSession? = null
+        set(value) {
+            field = value
+            _session.value = value
+        }
+
+    private val _session = MutableStateFlow<LiveKitCallSession?>(null)
+
+    /** The session of the current call, for the strip and the ongoing-call notification. */
+    val session: StateFlow<LiveKitCallSession?> = _session.asStateFlow()
 
     init {
         CallStore.addReleaseHook { disposeActive() }

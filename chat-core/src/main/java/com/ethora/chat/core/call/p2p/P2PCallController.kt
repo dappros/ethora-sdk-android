@@ -25,6 +25,7 @@ import livekit.org.webrtc.AudioSource
 import livekit.org.webrtc.AudioTrack
 import livekit.org.webrtc.Camera2Enumerator
 import livekit.org.webrtc.CameraVideoCapturer
+import com.ethora.chat.core.store.ChatToasts
 import livekit.org.webrtc.DataChannel
 import livekit.org.webrtc.DefaultVideoDecoderFactory
 import livekit.org.webrtc.DefaultVideoEncoderFactory
@@ -200,7 +201,7 @@ class P2PCallController(
                 } catch (e: Exception) {
                     log("negotiation step failed", e)
                     // A broken negotiation cannot recover on its own.
-                    fail("Could not set up the call", "negotiation-error")
+                    fail(ChatToasts.tr("call.error.p2pSetup"), "negotiation-error")
                 }
             }
         }
@@ -280,7 +281,7 @@ class P2PCallController(
             createConnection(servers)
         } catch (e: Exception) {
             log("peer connection setup failed", e)
-            fail("Could not start the call", "setup-error")
+            fail(ChatToasts.tr("call.error.p2pSetup"), "setup-error")
             return
         }
 
@@ -774,7 +775,7 @@ class P2PCallController(
         if (!connectedOnce) {
             _snapshot.update { it.copy(status = P2PStatus.CONNECTING) }
             connectTimer = later(timings.connectTimeoutMs) {
-                if (!connectedOnce) fail("Could not connect the call", "connect-timeout")
+                if (!connectedOnce) fail(ChatToasts.tr("call.error.p2pConnect"), "connect-timeout")
             }
         }
         events.onNegotiated()
@@ -833,7 +834,7 @@ class P2PCallController(
                 }
                 enqueue { restartIce() }
             }
-            is IceAction.GiveUp -> fail("Connection lost", "connection-failed")
+            is IceAction.GiveUp -> fail(ChatToasts.tr("call.error.p2pConnectionLost"), "connection-failed")
             IceAction.Recovered, IceAction.None -> Unit
         }
     }

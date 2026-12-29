@@ -10,63 +10,54 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.unit.LayoutDirection
 import com.ethora.chat.core.config.BackgroundChatConfig
 import com.ethora.chat.core.config.MessageBubbleStyle
 import com.ethora.chat.core.config.ChatColors as ConfigColors
 import com.ethora.chat.core.config.ChatTypographyConfig
 import com.ethora.chat.core.config.typographyFontScale
+import com.ethora.chat.core.i18n.isRtlLocale
+import com.ethora.chat.ui.i18n.rememberChatTranslator
 
-/**
- * Light color scheme
- */
-fun lightChatColorScheme(
-    colors: ConfigColors? = null
-): ColorScheme = lightColorScheme(
-    primary = parseHexColor(colors?.primary) ?: ChatColors.Primary,
-    secondary = parseHexColor(colors?.secondary) ?: ChatColors.Secondary,
-    background = ChatColors.Background,
-    surface = ChatColors.Surface,
-    onPrimary = ChatColors.OnPrimary,
-    onSecondary = ChatColors.OnSecondary,
-    onBackground = ChatColors.OnBackground,
-    onSurface = ChatColors.OnSurface,
-    error = ChatColors.Error
-)
+/** Light Material scheme derived from [ChatPalette]. */
+fun lightChatColorScheme(colors: ConfigColors? = null): ColorScheme =
+    resolvePalette(colors, resolveOverrides(null, null, colors, false), darkTheme = false)
+        .toColorScheme(parseHexColor(colors?.secondary))
 
-/**
- * Dark color scheme, built from the web SDK's dark tokens (see [ChatDarkPalette]).
- * Dark-variant config colours (`primaryDark`, `secondaryDark`) win over the
- * regular `primary`/`secondary` when present. Without `primaryDark`, the
- * primary is lifted slightly (as web does) so primary-coloured text and icons
- * stay legible on the dark surface, while buttons keep white text on it.
- */
-fun darkChatColorScheme(
-    colors: ConfigColors? = null
-): ColorScheme {
-    val configuredPrimary = parseHexColor(colors?.primary) ?: ChatColors.Primary
-    val primary = parseHexColor(colors?.primaryDark) ?: tintTowardWhite(configuredPrimary, 0.2f)
-    return darkColorScheme(
+/** Dark Material scheme derived from [ChatPalette]. */
+fun darkChatColorScheme(colors: ConfigColors? = null): ColorScheme =
+    resolvePalette(colors, resolveOverrides(null, null, colors, true), darkTheme = true)
+        .toColorScheme(parseHexColor(colors?.secondaryDark ?: colors?.secondary))
+
+/** Material roles for the components that read `MaterialTheme.colorScheme`. */
+private fun ChatPalette.toColorScheme(secondaryOverride: Color?): ColorScheme {
+    val base = if (dark) darkColorScheme() else lightColorScheme()
+    return base.copy(
         primary = primary,
-        onPrimary = ChatColors.OnPrimary,
-        primaryContainer = mixColors(configuredPrimary, ChatDarkPalette.Bg, 0.72f),
-        onPrimaryContainer = ChatDarkPalette.Text,
-        secondary = parseHexColor(colors?.secondaryDark ?: colors?.secondary) ?: ChatColors.Secondary,
+        onPrimary = textOnPrimary,
+        primaryContainer = messageBackgroundUser,
+        onPrimaryContainer = messageTextUser,
+        secondary = secondaryOverride ?: ChatColors.Secondary,
         onSecondary = ChatColors.OnSecondary,
-        background = ChatDarkPalette.ChatBg,
-        onBackground = ChatDarkPalette.Text,
-        surface = ChatDarkPalette.Bg,
-        onSurface = ChatDarkPalette.Text,
-        surfaceVariant = ChatDarkPalette.BgHover,
-        // Incoming message bodies read onSurfaceVariant, so keep it at full text strength.
-        onSurfaceVariant = ChatDarkPalette.Text,
-        surfaceContainerLow = ChatDarkPalette.BgSubtle,
-        surfaceContainer = ChatDarkPalette.BgSubtle,
-        surfaceContainerHigh = ChatDarkPalette.BgHover,
-        surfaceContainerHighest = ChatDarkPalette.BgHover,
-        outline = ChatDarkPalette.TextMuted,
-        outlineVariant = ChatDarkPalette.Border,
-        error = ChatDarkPalette.Danger,
-        onError = ChatDarkPalette.Bg
+        secondaryContainer = dateLabelBackground,
+        onSecondaryContainer = dateLabel,
+        background = chatBackground,
+        onBackground = text,
+        surface = surface,
+        onSurface = text,
+        surfaceVariant = surfaceSecondary,
+        onSurfaceVariant = textSecondary,
+        surfaceTint = surface,
+        surfaceContainerLowest = surface,
+        surfaceContainerLow = surface,
+        surfaceContainer = surface,
+        surfaceContainerHigh = surface,
+        surfaceContainerHighest = surfaceSecondary,
+        outline = textMuted,
+        outlineVariant = border,
+        error = danger,
+        onError = textOnPrimary
     )
 }
 
@@ -94,6 +85,11 @@ fun ChatTheme(
 ) {
     val colorScheme = if (darkTheme) darkChatColorScheme(colors) else lightChatColorScheme(colors)
     val overrides = resolveOverrides(bubble, background, colors, darkTheme)
+    val palette = resolvePalette(colors, overrides, darkTheme)
+    // The chat reads in its own interface language's direction; no chosen language keeps the host's.
+    val direction = rememberChatTranslator().locale?.let {
+        if (isRtlLocale(it)) LayoutDirection.Rtl else LayoutDirection.Ltr
+    } ?: LocalLayoutDirection.current
 
     // Resolve the host-provided font (Google Font by name or bundled res/font);
     // null keeps the platform default, identical to prior behaviour.
@@ -117,6 +113,8 @@ fun ChatTheme(
         }
         CompositionLocalProvider(
             LocalChatThemeOverrides provides overrides,
+            LocalChatPalette provides palette,
+            LocalLayoutDirection provides direction,
             LocalTextStyle provides resolvedTextStyle,
             // Bare Text() calls with no explicit colour would otherwise fall back
             // to Material's default black, which is invisible on the dark surface.

@@ -188,4 +188,47 @@ class PushRegistrationTest {
             gson.toJson(GatewaySubscriptionPayload("p", "t", "android", "j"))
         )
     }
+
+    private suspend fun registerWithKey(vararg answers: PushHttpResult): Pair<Boolean, FakeTransport> {
+        val transport = FakeTransport(answers.toMutableList())
+        PushRegistration.transport = transport
+        return PushRegistration.register("tok-key", tokenType = "fcm", config = enabled, language = "de", pushKey = "PK") to transport
+    }
+
+    @Test
+    fun `a backend without encrypted pushes is an error, never a registration in the clear`() = runTest {
+        val (ok, transport) = registerWithKey(PushHttpResult(422, """{"error":"\"pushKey\" is not allowed"}"""))
+        assertFalse(ok)
+        assertEquals("asked once", 1, transport.subscribeCalls.size)
+        val error = PushRegistration.diagnostics().lastError
+        assertEquals(422, error?.status)
+        assertTrue(error!!.message.contains("encrypted pushes"))
+    }
+
+    @Test
+    fun `other fields are dropped, the key stays in every request`() = runTest {
+        val (ok, transport) = registerWithKey(
+            PushHttpResult(422, """{"error":"\"language\" is not allowed"}"""), PushHttpResult(200, null)
+        )
+        assertTrue(ok)
+        assertEquals(listOf("de", null), transport.subscribeCalls.map { it.second.language })
+        assertEquals(listOf("PK", "PK"), transport.subscribeCalls.map { it.second.pushKey })
+    }
+
+    @Test
+    fun `a server error does not downgrade either`() = runTest {
+        val (ok, transport) = registerWithKey(PushHttpResult(503, "pushKey"))
+        assertFalse(ok)
+        assertEquals(listOf<String?>("PK"), transport.subscribeCalls.map { it.second.pushKey })
+    }
+
+    @Test
+    fun `turning encryption on for the same token is seen by the registration`() {
+        PushNotificationManager.setFcmToken("same", "fcm", null)
+        val token = PushNotificationManager.fcmToken.value
+        PushNotificationManager.setFcmToken("same", "fcm", "PK")
+        assertEquals("the token alone would not trigger it", token, PushNotificationManager.fcmToken.value)
+        assertEquals("PK", PushNotificationManager.pushKey.value)
+        PushNotificationManager.setFcmToken("same", "fcm", null)
+    }
 }

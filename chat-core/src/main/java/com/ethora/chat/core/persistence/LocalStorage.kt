@@ -47,7 +47,9 @@ class LocalStorage(private val context: Context) {
      */
     suspend fun saveUserToken(token: String) {
         appContext.chatStorageDataStore.edit { preferences ->
-            preferences[USER_TOKEN_KEY] = token
+            // The key store may refuse: the session then ends with the app, never stored in clear text.
+            val sealed = runCatching { SecretBox.device.seal(token) }.getOrNull()
+            if (sealed != null) preferences[USER_TOKEN_KEY] = sealed else preferences.remove(USER_TOKEN_KEY)
         }
     }
 
@@ -56,7 +58,7 @@ class LocalStorage(private val context: Context) {
      */
     fun getUserToken(): Flow<String?> {
         return appContext.chatStorageDataStore.data.map { preferences ->
-            preferences[USER_TOKEN_KEY]
+            SecretBox.device.open(preferences[USER_TOKEN_KEY])
         }
     }
 
@@ -65,7 +67,9 @@ class LocalStorage(private val context: Context) {
      */
     suspend fun saveRefreshToken(token: String) {
         appContext.chatStorageDataStore.edit { preferences ->
-            preferences[REFRESH_TOKEN_KEY] = token
+            // The key store may refuse: the session then ends with the app, never stored in clear text.
+            val sealed = runCatching { SecretBox.device.seal(token) }.getOrNull()
+            if (sealed != null) preferences[REFRESH_TOKEN_KEY] = sealed else preferences.remove(REFRESH_TOKEN_KEY)
         }
     }
 
@@ -74,7 +78,7 @@ class LocalStorage(private val context: Context) {
      */
     fun getRefreshToken(): Flow<String?> {
         return appContext.chatStorageDataStore.data.map { preferences ->
-            preferences[REFRESH_TOKEN_KEY]
+            SecretBox.device.open(preferences[REFRESH_TOKEN_KEY])
         }
     }
 

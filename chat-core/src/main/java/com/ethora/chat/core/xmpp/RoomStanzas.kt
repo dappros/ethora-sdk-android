@@ -110,6 +110,17 @@ object EthoraEventParser {
      * (a user's stanza or a MUC occupant always carries a resource, so it
      * cannot pass), and the domain must be this session's XMPP domain.
      */
+    fun isTrustedSender(from: String, ownDomain: String, allowed: List<String>?): Boolean {
+        if (allowed.isNullOrEmpty()) return isTrustedSender(from, ownDomain)
+        // The host pinned the senders, on top of the rule above, as `local@domain` or `local`.
+        if (!isTrustedSender(from, ownDomain)) return false
+        val sender = from.trim().lowercase()
+        return allowed.any { entry ->
+            val value = entry.trim().lowercase()
+            value.isNotEmpty() && (value == sender || value == sender.substringBefore('@'))
+        }
+    }
+
     fun isTrustedSender(from: String, ownDomain: String): Boolean {
         if (from.isEmpty() || from.contains('/')) return false
         val at = from.indexOf('@')

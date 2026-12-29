@@ -280,6 +280,29 @@ object BlockedUsers {
         return removed
     }
 
+    /**
+     * Unblocks [xmppUsername] and reloads the room list, so the private chats with them come
+     * back. Returns false when the server refused.
+     */
+    suspend fun unblock(xmppUsername: String): Boolean {
+        try {
+            RoomManagementAPIHelper.unblockUser(accountOf(xmppUsername))
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            return false
+        }
+        _ids.value = _ids.value - keyOf(xmppUsername)
+        try {
+            com.ethora.chat.core.networking.RoomsAPIHelper.getRooms().forEach { RoomStore.addRoom(it) }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("BlockedUsers", "Room list refresh after unblock failed", e)
+        }
+        return true
+    }
+
     fun reset() {
         _ids.value = emptySet()
         hydratedKey = null

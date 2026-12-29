@@ -277,33 +277,19 @@ object EthoraChatBootstrap {
                 return
             }
 
-            // 2. Resolve user.
+            // 2. Drop what belongs to another app, then find out who is signed in. A client
+            //    connected as somebody else must not be reused.
             try {
-                if (UserStore.currentUser.value == null) {
-                    val persisted = UserStore.loadUserFromPersistence()
-                    if (persisted != null) {
-                        UserStore.setUser(persisted)
-                        ApiClient.setUserToken(persisted.token ?: "")
-                    } else {
-                        val jwt = config.jwtLogin?.takeIf { it.enabled }?.token
-                            ?: localStorage.getJWTToken()
-                        if (jwt.isNullOrBlank()) {
-                            android.util.Log.w(TAG, "No JWT available; cannot auto-login")
-                            return
-                        }
-                        val login = withContext(Dispatchers.IO) {
-                            AuthAPIHelper.loginViaJWT(jwt)
-                        }
-                        if (login == null) {
-                            android.util.Log.e(TAG, "JWT /users/client failed")
-                            return
-                        }
-                        UserStore.setUser(login)
-                        ApiClient.setUserToken(login.token)
-                        localStorage.saveJWTToken(jwt)
-                        try { TokenManager.startAutoRefresh() } catch (_: Exception) {}
-                    }
+                com.ethora.chat.core.service.ChatDataScope.ensure(config)
+                val before = UserStore.currentUser.value?.xmppUsername
+                val resolved = com.ethora.chat.core.service.SessionResolver.start(config, null, localStorage)
+                if (resolved == null) {
+                    android.util.Log.w(TAG, "Nobody is signed in")
+                    return
                 }
+                if (_sharedXmppClient.value != null && before != resolved.xmppUsername) dropSharedClient()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
                 android.util.Log.w(TAG, "User resolution failed", e)
                 return
@@ -323,6 +309,7 @@ object EthoraChatBootstrap {
                 if (cached.isNotEmpty() && RoomStore.rooms.value.isEmpty()) {
                     RoomStore.setRooms(cached)
                 }
+                // The first answer is enough to go on; a room still missing is retried by Chat.
                 val remote = withContext(Dispatchers.IO) { RoomsAPIHelper.getRooms() }
                 if (remote.isNotEmpty()) RoomStore.setRooms(remote)
             } catch (e: Exception) {
@@ -397,6 +384,7 @@ object EthoraChatBootstrap {
             com.ethora.chat.core.service.LogoutService.setXMPPClient(client)
 
             // 6. Private store (chatjson) → per-room lastViewedTimestamp.
+            com.ethora.chat.ui.components.PendingMediaSender.process(client)
             try { InitBeforeLoadFlow.run(client) } catch (e: Exception) {
                 android.util.Log.w(TAG, "InitBeforeLoadFlow.run failed", e)
             }
@@ -417,7 +405,7 @@ object EthoraChatBootstrap {
             try {
                 val now = System.currentTimeMillis()
                 RoomStore.rooms.value.forEach { room ->
-                    if ((room.lastViewedTimestamp ?: 0L) <= 0L) {
+                    if (com.ethora.chat.core.store.UnreadRules.needsSeed(room.lastViewedTimestamp, room.apiUnreadCount)) {
                         RoomStore.setLastViewedTimestamp(room.jid, now)
                     }
                 }
@@ -425,37 +413,21 @@ object EthoraChatBootstrap {
                 android.util.Log.w(TAG, "Seeding lastViewedTimestamp baselines failed", e)
             }
 
-            // 7. Full history preload — this is the web `runHistoryPreloadScheduler`
-            //    equivalent. Loads 30 messages per room in batches of 5. Must run
-            //    here (not via a delegate callback) because the delegate-driven
-            //    path only fires when XMPPClient TRANSITIONS to connected — which
-            //    doesn't happen when Chat later reuses an already-connected
-            //    bootstrap client. Calling the loader directly guarantees history
-            //    lands in RoomStore BEFORE the user opens the Chat screen.
-            try {
-                val activeJid = com.ethora.chat.core.store.RoomStore.currentRoom.value?.jid
-                MessageLoader.loadInitialMessagesForAllRooms(
-                    xmppClient = client,
-                    activeRoomJid = activeJid,
-                    batchSize = 5,
-                    messagesPerRoom = 30
-                )
-                android.util.Log.d(TAG, "Initial history preload complete (${com.ethora.chat.core.store.RoomStore.rooms.value.size} rooms)")
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "loadInitialMessagesForAllRooms failed", e)
-            }
-
-            // 8. Background catchup with the delta/replace semantics. Quick no-op
-            //    after a fresh preload (all rooms' anchors will be in the pages
-            //    they just fetched), matters after suspend/reconnect.
-            try {
-                IncrementalHistoryLoader.updateMessagesTillLast(
-                    xmppClient = client,
-                    batchSize = 2,
-                    messagesPerFetch = 20
-                )
-            } catch (e: Exception) {
-                android.util.Log.w(TAG, "updateMessagesTillLast failed", e)
+            // 7. History preload, as `ChatConfig.historyPreload` says, in the background: hosts
+            //    waiting for isInitialized get the rooms and the read markers without it. Opened
+            //    rooms jump its queue. Rooms already cached catch up after every connect.
+            scope.launch {
+                try {
+                    MessageLoader.loadInitialMessagesForAllRooms(
+                        xmppClient = client,
+                        activeRoomJid = RoomStore.currentRoom.value?.jid
+                    )
+                    IncrementalHistoryLoader.updateMessagesTillLast(client)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w(TAG, "History preload failed", e)
+                }
             }
 
             lastBootstrapKey = key
@@ -471,6 +443,12 @@ object EthoraChatBootstrap {
                 lastFailedAtMs = System.currentTimeMillis()
             }
         }
+    }
+
+    private fun dropSharedClient() {
+        runCatching { _sharedXmppClient.value?.disconnect() }
+        _sharedXmppClient.value = null
+        runCatching { com.ethora.chat.internal.XMPPClientRegistry.clear() }
     }
 
     fun shutdown() {
@@ -508,7 +486,7 @@ object EthoraChatBootstrap {
     private fun bootstrapKey(config: ChatConfig): String {
         val jwt = config.jwtLogin?.token ?: ""
         val xmppUser = config.userLogin?.user?.xmppUsername ?: ""
-        return "$jwt|$xmppUser|${config.baseUrl ?: ""}|${config.xmppSettings?.host ?: ""}"
+        return "$jwt|$xmppUser|${config.appId ?: ""}|${config.baseUrl ?: ""}|${config.xmppSettings?.host ?: ""}"
     }
 }
 

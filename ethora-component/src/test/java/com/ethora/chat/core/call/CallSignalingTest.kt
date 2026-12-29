@@ -110,6 +110,8 @@ class CallSignalingTest {
     @Test
     fun `terminal call-state for the active room tears the call down`() {
         CallStore.startOutgoingCall("unitroomend@conf.test", "Bob", "unitroomend", CallKind.VIDEO, "bob", now)
+        // Until the server named our call, a terminal event may belong to the previous one.
+        CallStore.setOutgoingCallToken("unitroomend@conf.test", "tok", "c-end", now)
         val cancel = CallStanzas.directMessage(
             "me@host", "call-state-9",
             CallStanzas.stateData("cancelled", callId = null, room = "unitroomend")

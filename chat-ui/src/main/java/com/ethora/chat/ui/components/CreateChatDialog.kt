@@ -2,400 +2,221 @@ package com.ethora.chat.ui.components
 
 import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
-import com.ethora.chat.core.models.RoomMember
 import com.ethora.chat.core.models.RoomType
 import com.ethora.chat.core.store.RoomStore
 import com.ethora.chat.core.store.UserStore
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.ChatIcons
+import com.ethora.chat.ui.styling.chatPalette
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 /**
- * Chat type option (matches web ChatAccessOption)
+ * New chat (RN `NewChatModal`): picture, name, description, and here also the chat type and, for
+ * a members-only chat, who to add. Stays open while [busy]; the caller closes it once the chat exists.
  */
-data class ChatTypeOption(
-    val name: String,
-    val id: String
-)
-
-/**
- * Chat types (matches web CHAT_TYPES)
- */
-val CHAT_TYPES = listOf(
-    ChatTypeOption("Public", "public"),
-    ChatTypeOption("Members-only", "group")
-)
-
-/**
- * Dialog for creating a new chat - fully matches web NewChatModal
- */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun CreateChatDialog(
     onDismiss: () -> Unit,
-    onCreateChat: (String, RoomType, String?, String?, List<String>?) -> Unit
+    onCreateChat: (String, RoomType, String?, String?, List<String>?) -> Unit,
+    busy: Boolean = false
 ) {
-    var activeTab by remember { mutableStateOf(0) } // 0 = room creation, 1 = user selection
-    var title by remember { mutableStateOf(TextFieldValue("")) }
-    var description by remember { mutableStateOf(TextFieldValue("")) }
-    var selectedType by remember { mutableStateOf(CHAT_TYPES[0]) } // Default to Public
-    var profileImageUri by remember { mutableStateOf<Uri?>(null) }
-    var profileImageFile by remember { mutableStateOf<File?>(null) }
-    var errors by remember { mutableStateOf(mapOf<String, String>()) }
-    var selectedUsers by remember { mutableStateOf<List<RoomMember>>(emptyList()) }
-    var showTypeMenu by remember { mutableStateOf(false) }
-    
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
     val context = LocalContext.current
-    
-    // Image picker launcher
-    val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
-    ) { uri: Uri? ->
-        uri?.let {
-            profileImageUri = it
-            profileImageFile = uriToFile(context, it)
-        }
-    }
-    
-    // Get all users from rooms (similar to web's usersSet)
-    val allUsers = remember {
-        RoomStore.rooms.value.flatMap { room ->
-            room.members ?: emptyList()
-        }.distinctBy { it.id }
-    }
-    
-    val isValid = remember(title.text) {
-        title.text.length >= 3
-    }
-    
-    fun validateRoomName(name: String): String {
-        return if (name.trim().length < 3) {
-            "Room name must be at least 3 characters."
-        } else {
-            ""
-        }
-    }
-    
-    Dialog(onDismissRequest = onDismiss) {
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .fillMaxHeight(0.9f)
-                .padding(16.dp),
-            shape = MaterialTheme.shapes.large
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(24.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                // Header with close button
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = if (activeTab == 0) "Create New Chat" else "Select users to add to Chat",
-                        style = MaterialTheme.typography.headlineSmall.copy(
-                            fontWeight = FontWeight.SemiBold
-                        )
-                    )
-                    IconButton(onClick = onDismiss) {
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = "Close"
-                        )
-                    }
-                }
-                
-                when (activeTab) {
-                    0 -> {
-                        // Room creation tab
-                        Column(
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            // Profile image placeholder
-                            ProfileImagePlaceholder(
-                                imageUri = profileImageUri,
-                                onImageClick = { imagePickerLauncher.launch("image/*") },
-                                onRemoveClick = {
-                                    profileImageUri = null
-                                    profileImageFile = null
-                                },
-                                modifier = Modifier
-                                    .size(120.dp)
-                                    .align(Alignment.CenterHorizontally)
-                            )
-                            
-                            // Room name
-                            OutlinedTextField(
-                                value = title,
-                                onValueChange = { newValue ->
-                                    title = newValue
-                                    errors = errors + ("name" to validateRoomName(newValue.text))
-                                },
-                                label = { Text("Enter Room Name") },
-                                modifier = Modifier.fillMaxWidth(),
-                                singleLine = true,
-                                placeholder = { Text("Enter Room Name") },
-                                isError = errors["name"]?.isNotEmpty() == true,
-                                supportingText = errors["name"]?.let { { Text(it) } }
-                            )
-                            
-                            // Chat type selector
-                            ExposedDropdownMenuBox(
-                                expanded = showTypeMenu,
-                                onExpandedChange = { showTypeMenu = !showTypeMenu }
-                            ) {
-                                OutlinedTextField(
-                                    value = selectedType.name,
-                                    onValueChange = {},
-                                    readOnly = true,
-                                    label = { Text("Chat Type") },
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .menuAnchor(),
-                                    trailingIcon = {
-                                        ExposedDropdownMenuDefaults.TrailingIcon(expanded = showTypeMenu)
-                                    }
-                                )
-                                ExposedDropdownMenu(
-                                    expanded = showTypeMenu,
-                                    onDismissRequest = { showTypeMenu = false }
-                                ) {
-                                    CHAT_TYPES.forEach { type ->
-                                        DropdownMenuItem(
-                                            text = { Text(type.name) },
-                                            onClick = {
-                                                selectedType = type
-                                                showTypeMenu = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                            
-                            // Description (optional)
-                            OutlinedTextField(
-                                value = description,
-                                onValueChange = { description = it },
-                                label = { Text("Description (optional)") },
-                                modifier = Modifier.fillMaxWidth(),
-                                maxLines = 3,
-                                placeholder = { Text("Enter description") }
-                            )
-                            
-                            // Add users button (only for group type)
-                            if (selectedType.id == "group") {
-                                OutlinedButton(
-                                    onClick = { activeTab = 1 },
-                                    modifier = Modifier.fillMaxWidth()
-                                ) {
-                                    Text("Add users")
-                                }
-                            }
-                            
-                            // Buttons
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                OutlinedButton(
-                                    onClick = onDismiss,
-                                    modifier = Modifier.weight(1f)
-                                ) {
-                                    Text("Cancel")
-                                }
-                                Button(
-                                    onClick = {
-                                        val members = if (selectedType.id == "group") {
-                                            selectedUsers.mapNotNull { it.xmppUsername }
-                                        } else {
-                                            null
-                                        }
-                                        onCreateChat(
-                                            title.text.trim(),
-                                            if (selectedType.id == "public") RoomType.PUBLIC else RoomType.GROUP,
-                                            description.text.takeIf { it.isNotBlank() },
-                                            profileImageFile?.absolutePath,
-                                            members
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                    enabled = isValid
-                                ) {
-                                    Text("Create")
-                                }
-                            }
-                        }
-                    }
-                    1 -> {
-                        // User selection tab
-                        Column(
-                            modifier = Modifier.fillMaxHeight(),
-                            verticalArrangement = Arrangement.spacedBy(16.dp)
-                        ) {
-                            Text(
-                                text = "Select Users (max 20)",
-                                style = MaterialTheme.typography.titleMedium.copy(
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            )
-                            
-                            var searchText by remember { mutableStateOf(TextFieldValue("")) }
-                            
-                            // Search bar
-                            OutlinedTextField(
-                                value = searchText,
-                                onValueChange = { searchText = it },
-                                modifier = Modifier.fillMaxWidth(),
-                                placeholder = { Text("Search users...") },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = Icons.Default.Search,
-                                        contentDescription = "Search"
-                                    )
-                                },
-                                singleLine = true
-                            )
-                            
-                            // Users list
-                            val filteredUsers = remember(allUsers, searchText.text) {
-                                val query = searchText.text.lowercase()
-                                allUsers.filter { user ->
-                                    val fullName = "${user.firstName ?: ""} ${user.lastName ?: ""}".trim()
-                                    fullName.lowercase().contains(query)
-                                }
-                            }
-                            
-                            LazyColumn(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .weight(1f)
-                            ) {
-                                items(filteredUsers) { user ->
-                                    UserSelectionItem(
-                                        user = user,
-                                        isSelected = selectedUsers.any { it.id == user.id },
-                                        onToggle = {
-                                            if (selectedUsers.any { it.id == user.id }) {
-                                                selectedUsers = selectedUsers.filter { it.id != user.id }
-                                            } else {
-                                                if (selectedUsers.size < 20) {
-                                                    selectedUsers = selectedUsers + user
-                                                }
-                                            }
-                                        },
-                                        enabled = selectedUsers.size < 20 || selectedUsers.any { it.id == user.id }
-                                    )
-                                }
-                            }
-                            
-                            // Back button
-                            OutlinedButton(
-                                onClick = { activeTab = 0 },
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Back to creation")
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
+    val scope = rememberCoroutineScope()
+    var picking by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf("") }
+    var description by remember { mutableStateOf("") }
+    var type by remember { mutableStateOf(RoomType.PUBLIC) }
+    var picture by remember { mutableStateOf<File?>(null) }
+    var members by remember { mutableStateOf<Set<String>>(emptySet()) }
+    val people = remember { knownPeople(RoomStore.rooms.value, UserStore.currentUser.value?.xmppUsername) }
+    val nameValid = name.trim().length >= 3
 
-/**
- * Profile image placeholder component
- */
-@Composable
-private fun ProfileImagePlaceholder(
-    imageUri: Uri?,
-    onImageClick: () -> Unit,
-    onRemoveClick: () -> Unit,
-    modifier: Modifier = Modifier
-) {
-    Box(
-        modifier = modifier,
-        contentAlignment = Alignment.Center
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri: Uri? ->
+        if (uri != null) scope.launch { picture = copyPickedImage(context, uri) }
+    }
+
+    Dialog(
+        onDismissRequest = { if (picking) picking = false else if (!busy) onDismiss() },
+        properties = DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
         Box(
-            modifier = Modifier
-                .matchParentSize()
-                .clip(CircleShape)
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .clickable(onClick = onImageClick)
-                .border(
-                    2.dp,
-                    MaterialTheme.colorScheme.outline.copy(alpha = 0.3f),
-                    CircleShape
-                )
+            Modifier
+                .fillMaxSize()
+                .background(palette.listBackground)
+                .clickable(remember { MutableInteractionSource() }, indication = null, enabled = !busy, onClick = onDismiss)
+                .imePadding()
+                .padding(24.dp),
+            contentAlignment = Alignment.Center
         ) {
-            if (imageUri != null) {
-                AsyncImage(
-                    model = imageUri,
-                    contentDescription = "Profile image",
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Default.AddPhotoAlternate,
-                    contentDescription = "Add photo",
-                    modifier = Modifier
-                        .fillMaxSize(0.6f)
-                        .align(Alignment.Center),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        if (imageUri != null) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 6.dp, y = (-6).dp)
-                    .size(32.dp),
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.error,
-                tonalElevation = 2.dp,
-                shadowElevation = 2.dp
+            ChatDialogCard(
+                maxWidth = 380.dp,
+                radius = 20.dp,
+                // Taps on the card itself are not taps on the backdrop.
+                modifier = Modifier.clickable(remember { MutableInteractionSource() }, indication = null) { }
             ) {
-                IconButton(
-                    onClick = onRemoveClick,
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Close,
-                        contentDescription = "Remove image",
-                        tint = MaterialTheme.colorScheme.onError,
-                        modifier = Modifier.size(16.dp)
+                Text(
+                    t(if (picking) "modal.newChat.selectUsersTitle" else "modal.newChat.title"),
+                    color = palette.text,
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (picking) {
+                    MemberPicker(
+                        people = people,
+                        selected = members,
+                        onToggle = { members = if (it in members) members - it else members + it },
+                        modifier = Modifier.padding(top = 16.dp)
+                    )
+                    ChatButton(
+                        t("action.backToCreation"),
+                        onClick = { picking = false },
+                        modifier = Modifier.fillMaxWidth().padding(top = 16.dp)
+                    )
+                    return@ChatDialogCard
+                }
+                Column(Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .padding(vertical = 18.dp)
+                            .size(72.dp)
+                            .clip(CircleShape)
+                            .background(palette.icon)
+                            .combinedClickable(
+                                enabled = !busy,
+                                onClickLabel = t("action.addPhoto"),
+                                onLongClickLabel = if (picture != null) t("action.removePhoto") else null,
+                                onLongClick = { picture = null },
+                                onClick = {
+                                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                }
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (picture != null) {
+                            AsyncImage(
+                                model = picture,
+                                contentDescription = t("action.changePhoto"),
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Icon(ChatIcons.Camera, t("action.addPhoto"), Modifier.size(26.dp), tint = palette.textOnPrimary)
+                        }
+                    }
+                    ChatTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        placeholder = t("modal.newChat.roomNamePlaceholder"),
+                        error = if (name.isNotEmpty() && !nameValid) t("modal.newChat.nameTooShort") else null,
+                        enabled = !busy
+                    )
+                    ChatTextField(
+                        value = description,
+                        onValueChange = { description = it },
+                        placeholder = t("modal.newChat.descriptionPlaceholder"),
+                        singleLine = false,
+                        minHeight = 88.dp,
+                        enabled = !busy,
+                        modifier = Modifier.padding(top = 12.dp)
+                    )
+                    TypeChoice(type, enabled = !busy, onPick = { type = it }, modifier = Modifier.padding(top = 12.dp))
+                    if (type == RoomType.GROUP) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.surfaceSecondary)
+                                .clickable(enabled = !busy) { picking = true }
+                                .heightIn(min = 48.dp)
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(ChatIcons.Plus, null, Modifier.size(20.dp), tint = palette.primary)
+                            Text(
+                                if (members.isEmpty()) t("action.addUsers")
+                                else t("action.addUsersCount", mapOf("count" to members.size)),
+                                color = palette.text,
+                                fontSize = 16.sp
+                            )
+                        }
+                    }
+                }
+                Row(Modifier.fillMaxWidth().padding(top = 20.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    ChatButton(
+                        t("action.cancel"),
+                        onClick = onDismiss,
+                        kind = ChatButtonKind.SECONDARY,
+                        enabled = !busy,
+                        modifier = Modifier.weight(1f)
+                    )
+                    ChatButton(
+                        t("modal.newChat.createButton"),
+                        onClick = {
+                            onCreateChat(
+                                name.trim(),
+                                type,
+                                description.trim().ifEmpty { null },
+                                picture?.absolutePath,
+                                members.toList().takeIf { type == RoomType.GROUP }
+                            )
+                        },
+                        enabled = nameValid,
+                        busy = busy,
+                        modifier = Modifier.weight(1f)
                     )
                 }
             }
@@ -403,72 +224,77 @@ private fun ProfileImagePlaceholder(
     }
 }
 
-/**
- * User selection item
- */
+/** Public or members-only, as two halves of one control. */
 @Composable
-private fun UserSelectionItem(
-    user: RoomMember,
-    isSelected: Boolean,
-    onToggle: () -> Unit,
-    enabled: Boolean
+private fun TypeChoice(type: RoomType, enabled: Boolean, onPick: (RoomType) -> Unit, modifier: Modifier = Modifier) {
+    val t = rememberChatTranslator()
+    SegmentedControl(
+        options = listOf(
+            RoomType.PUBLIC to t("modal.newChat.typePublic"),
+            RoomType.GROUP to t("modal.chatProfile.typeGroup")
+        ),
+        selected = type,
+        onSelect = onPick,
+        enabled = enabled,
+        modifier = modifier
+    )
+}
+
+/** Segmented control: one raised segment on a filled track. */
+@Composable
+internal fun <T> SegmentedControl(
+    options: List<Pair<T, String>>,
+    selected: T?,
+    onSelect: (T) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
 ) {
+    val palette = chatPalette()
     Row(
-        modifier = Modifier
+        modifier
             .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onToggle)
-            .padding(vertical = 8.dp, horizontal = 16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(12.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(palette.surfaceSecondary)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp)
     ) {
-        Checkbox(
-            checked = isSelected,
-            onCheckedChange = { onToggle() },
-            enabled = enabled
-        )
-        Text(
-            text = "${user.firstName ?: ""} ${user.lastName ?: ""}".trim().takeIf { it.isNotBlank() }
-                ?: user.name ?: user.xmppUsername ?: user.id,
-            modifier = Modifier.weight(1f),
-            style = MaterialTheme.typography.bodyMedium
-        )
+        options.forEach { (value, label) ->
+            val active = value == selected
+            androidx.compose.material3.Surface(
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(9.dp),
+                color = if (active) palette.surface else androidx.compose.ui.graphics.Color.Transparent,
+                shadowElevation = if (active) 2.dp else 0.dp
+            ) {
+                Text(
+                    label,
+                    color = if (active) palette.text else palette.textSecondary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Medium,
+                    textAlign = TextAlign.Center,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .selectable(selected = active, enabled = enabled, role = Role.RadioButton) { onSelect(value) }
+                        .padding(vertical = 9.dp)
+                )
+            }
+        }
     }
 }
 
-/**
- * Helper to convert URI to File
- */
-private fun uriToFile(context: android.content.Context, uri: Uri): File? {
-    val fileName = getFileName(context, uri) ?: return null
-    val cacheDir = context.cacheDir
-    val file = File(cacheDir, fileName)
-    
+/** Copies a picked image to the cache, so it can be uploaded after the grant is gone. */
+internal suspend fun copyPickedImage(context: android.content.Context, uri: Uri): File? = withContext(Dispatchers.IO) {
+    val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+    val extension = android.webkit.MimeTypeMap.getSingleton().getExtensionFromMimeType(mime) ?: "jpg"
+    val file = File(context.cacheDir, "picked-${System.currentTimeMillis()}.$extension")
     try {
-        context.contentResolver.openInputStream(uri)?.use { inputStream ->
-            java.io.FileOutputStream(file).use { outputStream ->
-                inputStream.copyTo(outputStream)
-            }
+        context.contentResolver.openInputStream(uri)?.use { input ->
+            file.outputStream().use { input.copyTo(it) }
+            file
         }
-        return file
     } catch (e: Exception) {
-        android.util.Log.e("CreateChatDialog", "Error converting URI to file", e)
-        return null
+        android.util.Log.w("EthoraPicker", "Could not read the picked image", e)
+        file.delete()
+        null
     }
-}
-
-/**
- * Helper to get file name from URI
- */
-private fun getFileName(context: android.content.Context, uri: Uri): String? {
-    if (uri.scheme == "content") {
-        context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
-            if (cursor.moveToFirst()) {
-                val nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
-                if (nameIndex != -1) {
-                    return cursor.getString(nameIndex)
-                }
-            }
-        }
-    }
-    return uri.lastPathSegment
 }

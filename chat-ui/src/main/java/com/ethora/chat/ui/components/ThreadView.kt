@@ -1,54 +1,73 @@
 package com.ethora.chat.ui.components
 
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowBack
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
-import androidx.compose.material3.Divider
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
-import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.unit.sp
+import com.ethora.chat.core.config.TypingIndicatorPosition
+import com.ethora.chat.core.e2ee.E2eeRuntime
 import com.ethora.chat.core.models.Message
 import com.ethora.chat.core.models.Room
 import com.ethora.chat.core.threads.ThreadSupport
+import com.ethora.chat.ui.i18n.rememberChatTranslator
+import com.ethora.chat.ui.styling.LocalChatThemeOverrides
+import com.ethora.chat.ui.styling.chatPalette
+import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlin.math.abs
 
 /**
  * The thread that is open: its root key (the parent's archive id) and a fallback
@@ -57,373 +76,267 @@ import com.ethora.chat.core.threads.ThreadSupport
  */
 data class ThreadTarget(val key: String, val fallback: Message)
 
+internal fun localDay(message: Message): LocalDate =
+    java.time.Instant.ofEpochMilli(message.date.time).atZone(ZoneId.systemDefault()).toLocalDate()
+
 /**
- * Full-screen thread panel, web `ThreadWrapper`: the root, its replies (main list
- * filter is the inverse), a composer with "Also send to <room>", and the reply
- * actions. Opened from the Reply item, the quote, or the reply count pill.
- *
- * Replies are fetched from the archive until the root is reached, 100 per page.
+ * A thread over the chat (RN `ThreadWrapper`): the root, its replies and the full composer with
+ * "Also send to". It slides in from the end; the arrow, system Back and a swipe from the start
+ * edge close it.
  */
 @Composable
-fun ThreadDialog(
+internal fun ThreadPane(
     room: Room,
     target: ThreadTarget,
-    viewModel: ChatRoomViewModel,
-    allMessages: List<Message>,
-    isMine: (Message) -> Boolean,
-    localPartOfCurrentUser: String?,
-    reactionsEnabled: Boolean,
-    quickReactions: List<String>,
-    pickerEnabled: Boolean,
-    interactionsEnabled: Boolean,
-    onClose: () -> Unit
+    actions: ConversationActions,
+    composerBlocked: @Composable (() -> Unit)?,
+    onClose: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    Dialog(
-        onDismissRequest = onClose,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = MaterialTheme.colorScheme.background
-        ) {
-            ThreadContent(
-                room = room,
-                target = target,
-                viewModel = viewModel,
-                allMessages = allMessages,
-                isMine = isMine,
-                localPartOfCurrentUser = localPartOfCurrentUser,
-                reactionsEnabled = reactionsEnabled,
-                quickReactions = quickReactions,
-                pickerEnabled = pickerEnabled,
-                interactionsEnabled = interactionsEnabled,
-                onClose = onClose
-            )
+    val scope = rememberCoroutineScope()
+    val focus = LocalFocusManager.current
+    // 0 in place, 1 off screen.
+    val away = remember { Animatable(1f) }
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val closed by rememberUpdatedState(onClose)
+    val close: () -> Unit = remember {
+        {
+            focus.clearFocus()
+            scope.launch {
+                away.animateTo(1f, tween(240))
+                closed()
+            }
         }
     }
+    RoomOverlays.Register()
+    LaunchedEffect(Unit) {
+        focus.clearFocus()
+        away.animateTo(0f, tween(320))
+    }
+    BackHandler { close() }
+
+    Box(
+        modifier
+            .fillMaxSize()
+            .graphicsLayer {
+                translationX = away.value * size.width * if (rtl) -1 else 1
+                shadowElevation = if (away.value > 0f) 8.dp.toPx() else 0f
+            }
+            .background(LocalChatThemeOverrides.current.chatBackground ?: chatPalette().chatBackground)
+            // The chat is underneath: touches on empty parts must not reach it.
+            .pointerInput(Unit) { }
+            .edgeSwipe(
+                rtl = rtl,
+                onDrag = { scope.launch { away.snapTo(it) } },
+                onRelease = { fraction, velocity ->
+                    if (shouldCloseOnRelease(fraction, velocity)) close() else scope.launch { away.animateTo(0f, tween(240)) }
+                }
+            )
+    ) {
+        ThreadContent(room, target, actions, composerBlocked, close)
+    }
 }
+
+/** A drag that starts at the start edge: its share of the width, then the speed it ended with, in dp/s. */
+private fun Modifier.edgeSwipe(rtl: Boolean, onDrag: (Float) -> Unit, onRelease: (Float, Float) -> Unit): Modifier =
+    pointerInput(rtl) {
+        val direction = if (rtl) -1 else 1
+        awaitEachGesture {
+            val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+            val fromEdge = if (rtl) size.width - down.position.x else down.position.x
+            if (fromEdge > 28.dp.toPx()) return@awaitEachGesture
+            val tracker = VelocityTracker()
+            var dragging = false
+            var fraction = 0f
+            while (true) {
+                val change = awaitPointerEvent(PointerEventPass.Initial).changes.firstOrNull { it.id == down.id } ?: break
+                val dx = (change.position.x - down.position.x) * direction
+                val dy = abs(change.position.y - down.position.y)
+                if (!dragging) {
+                    if (!change.pressed || dy > 16.dp.toPx()) break
+                    dragging = dx > 12.dp.toPx()
+                }
+                if (dragging) {
+                    tracker.addPosition(change.uptimeMillis, change.position)
+                    fraction = (dx / size.width).coerceIn(0f, 1f)
+                    onDrag(fraction)
+                    val released = !change.pressed
+                    change.consume()
+                    if (released) break
+                }
+            }
+            if (dragging) onRelease(fraction, tracker.calculateVelocity().x * direction / density)
+        }
+    }
 
 @Composable
 private fun ThreadContent(
     room: Room,
     target: ThreadTarget,
-    viewModel: ChatRoomViewModel,
-    allMessages: List<Message>,
-    isMine: (Message) -> Boolean,
-    localPartOfCurrentUser: String?,
-    reactionsEnabled: Boolean,
-    quickReactions: List<String>,
-    pickerEnabled: Boolean,
-    interactionsEnabled: Boolean,
+    actions: ConversationActions,
+    composerBlocked: @Composable (() -> Unit)?,
     onClose: () -> Unit
 ) {
-    val clipboard = LocalClipboardManager.current
-    val threadLoading by viewModel.threadLoading.collectAsState()
-    val parentKey = target.key
-
-    val root: Message = remember(allMessages, parentKey, target.fallback) {
-        allMessages.firstOrNull { ThreadSupport.threadKey(it) == parentKey || it.id == parentKey }
-            ?: target.fallback
+    val t = rememberChatTranslator()
+    val palette = chatPalette()
+    val viewModel = actions.viewModel
+    val scope = rememberCoroutineScope()
+    val loading by viewModel.threadLoading.collectAsState()
+    val composing by viewModel.composingUsers.collectAsState()
+    val all = actions.allMessages
+    val root = remember(all, target) {
+        all.firstOrNull { ThreadSupport.threadKey(it) == target.key || it.id == target.key } ?: target.fallback
     }
-    val replies: List<Message> = remember(allMessages, parentKey) {
-        allMessages
-            .filter { ThreadSupport.isThreadReplyOf(it, parentKey) }
-            .sortedBy { it.timestamp ?: it.date.time }
+    val replies = remember(all, target.key) {
+        all.filter { ThreadSupport.isThreadReplyOf(it, target.key) }.sortedBy { it.timestamp ?: it.date.time }
     }
+    val rows = remember(root, replies) { listOf(root) + replies }
 
-    // Older replies come from the archive until the root is reached.
-    LaunchedEffect(parentKey) {
-        viewModel.loadThreadHistory(parentKey)
-    }
+    var editing by remember { mutableStateOf<Message?>(null) }
+    var deleting by remember { mutableStateOf<Message?>(null) }
+    var alsoSend by remember { mutableStateOf(false) }
+    val menu = remember { MessageMenuState() }
+    val here = ConversationActions(
+        viewModel = viewModel,
+        config = actions.config,
+        allMessages = all,
+        myLocalPart = actions.myLocalPart,
+        isMine = actions.isMine,
+        receiptOf = actions.receiptOf,
+        pendingMediaOf = actions.pendingMediaOf,
+        onOpenFile = actions.onOpenFile,
+        onOpenProfile = actions.onOpenProfile,
+        onEdit = { editing = it },
+        onDelete = { deleting = it },
+        onOpenThread = null
+    )
 
-    var menuFor by remember { mutableStateOf<Message?>(null) }
-    var menuTap by remember { mutableStateOf(Offset.Zero) }
-    var menuBounds by remember { mutableStateOf(Offset.Zero to Offset.Zero) }
-    var listOrigin by remember { mutableStateOf(Offset.Zero) }
-    var listSize by remember { mutableStateOf(Offset.Zero) }
+    LaunchedEffect(target.key) { viewModel.loadThreadHistory(target.key) }
 
-    val reactionHandler: (Message) -> ((String) -> Unit)? = { msg ->
-        if (reactionsEnabled && interactionsEnabled) {
-            val handler: (String) -> Unit = { shortcode -> viewModel.toggleReaction(msg, shortcode) }
-            handler
+    val list = rememberLazyListState()
+    KeepBottomInPlace(list)
+    val atBottom by remember { derivedStateOf { !list.canScrollForward } }
+    var unread by remember { mutableIntStateOf(0) }
+    var tail by remember { mutableStateOf<String?>(null) }
+    // Follow new replies from the bottom, count them from higher up; one's own always scrolls.
+    LaunchedEffect(replies.lastOrNull()?.id, replies.size) {
+        val newest = replies.lastOrNull() ?: return@LaunchedEffect
+        val known = tail
+        if (newest.id == known) return@LaunchedEffect
+        tail = newest.id
+        val total = list.layoutInfo.totalItemsCount
+        val last = list.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+        if (known == null || here.isMine(newest) || last >= total - 3) {
+            list.scrollToItem(replies.size, Int.MAX_VALUE / 2)
         } else {
-            null
+            unread += replies.size - 1 - replies.indexOfLast { it.id == known }
         }
     }
+    LaunchedEffect(atBottom) { if (atBottom) unread = 0 }
 
-    var editingId by remember { mutableStateOf<String?>(null) }
-    var composerText by remember { mutableStateOf("") }
-    var alsoSendToRoom by remember { mutableStateOf(false) }
-    var deleteId by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding()
-    ) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onClose) {
-                Icon(imageVector = Icons.Default.ArrowBack, contentDescription = "Close thread")
-            }
-            Text(
-                text = "Thread",
-                style = MaterialTheme.typography.titleMedium,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 4.dp)
-            )
-            if (threadLoading) {
-                Text(
-                    text = "Loading replies...",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 12.dp)
-                )
-            }
-        }
-        Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-
-        // Root message, then replies
+    Column(Modifier.fillMaxSize()) {
+        ChatPageHeader(title = t("thread.title"), onBack = onClose)
         Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .onGloballyPositioned { coords ->
-                    val pos = coords.positionInRoot()
-                    listOrigin = Offset(pos.x, pos.y)
-                    listSize = Offset(coords.size.width.toFloat(), coords.size.height.toFloat())
-                }
+            Modifier.weight(1f).fillMaxWidth().hideKeyboardOnTap().onGloballyPositioned {
+                menu.area = Rect(it.positionInRoot(), Size(it.size.width.toFloat(), it.size.height.toFloat()))
+            }
         ) {
-            LazyColumn(
-                state = rememberLazyListState(),
-                contentPadding = PaddingValues(vertical = 8.dp),
-                modifier = Modifier.fillMaxSize()
-            ) {
-                item(key = "root-${root.id}") {
-                    ThreadBubble(
-                        message = root,
-                        isMine = isMine(root),
-                        currentUserLocalPart = localPartOfCurrentUser,
-                        reactionsEnabled = reactionsEnabled,
-                        interactionsEnabled = interactionsEnabled,
-                        viewModel = viewModel,
-                        onLongPress = { tap, bounds ->
-                            menuTap = tap
-                            menuBounds = bounds
-                            menuFor = root
-                        }
-                    )
-                    Divider(
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-                    )
-                }
-                if (replies.isEmpty() && !threadLoading) {
-                    item(key = "no-replies") {
-                        Text(
-                            text = "No replies yet",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
-                        )
+            LazyColumn(Modifier.fillMaxSize(), state = list, contentPadding = PaddingValues(vertical = 8.dp)) {
+                itemsIndexed(rows, key = { index, message -> if (index == 0) "root-${message.id}" else message.id }) { index, message ->
+                    Column {
+                        if (index == 0 || localDay(message) != localDay(rows[index - 1])) ConversationDay(message, actions.config)
+                        ConversationMessage(message, here, menu)
                     }
                 }
-                items(replies, key = { "reply-${it.id}" }) { reply ->
-                    ThreadBubble(
-                        message = reply,
-                        isMine = isMine(reply),
-                        currentUserLocalPart = localPartOfCurrentUser,
-                        reactionsEnabled = reactionsEnabled,
-                        interactionsEnabled = interactionsEnabled,
-                        viewModel = viewModel,
-                        onLongPress = { tap, bounds ->
-                            menuTap = tap
-                            menuBounds = bounds
-                            menuFor = reply
-                        }
-                    )
-                }
             }
-
-            // Context menu, positioned in this list's coordinates
-            menuFor?.let { msg ->
-                val relLeft = menuBounds.first.x - listOrigin.x
-                val relTop = menuBounds.first.y - listOrigin.y
-                val relRight = menuBounds.second.x - listOrigin.x
-                val relBottom = menuBounds.second.y - listOrigin.y
-                val mineSet: Set<String> = localPartOfCurrentUser
-                    ?.let { msg.reaction?.get(it)?.emoji?.toSet() }
-                    .orEmpty()
-                MessageContextMenu(
-                    message = msg,
-                    isUser = isMine(msg),
-                    visible = true,
-                    tapX = menuTap.x - listOrigin.x,
-                    tapY = menuTap.y - listOrigin.y,
-                    boundsLeft = relLeft,
-                    boundsTop = relTop,
-                    boundsRight = relRight,
-                    boundsBottom = relBottom,
-                    containerWidthPx = listSize.x,
-                    containerHeightPx = listSize.y,
-                    onDismiss = { menuFor = null },
-                    onCopy = { clipboard.setText(AnnotatedString(msg.body)) },
-                    onEdit = {
-                        editingId = msg.id
-                        composerText = msg.body
-                        menuFor = null
-                    },
-                    onDelete = {
-                        deleteId = msg.id
-                        menuFor = null
-                    },
-                    onResend = {
-                        viewModel.resendMessage(msg.id)
-                        menuFor = null
-                    },
-                    quickReactions = if (reactionsEnabled && interactionsEnabled) quickReactions else null,
-                    myReactions = mineSet,
-                    pickerEnabled = pickerEnabled,
-                    onReaction = reactionHandler(msg),
-                    onReply = null
+            if (loading && replies.isEmpty()) {
+                CircularProgressIndicator(
+                    Modifier.align(Alignment.TopCenter).padding(top = 8.dp).size(24.dp),
+                    color = palette.primary, strokeWidth = 2.dp
                 )
             }
-        }
-
-        // Composer
-        Divider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-        if (editingId == null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Checkbox(checked = alsoSendToRoom, onCheckedChange = { alsoSendToRoom = it })
-                Text(
-                    text = "Also send to ${room.name}",
-                    style = MaterialTheme.typography.bodySmall,
-                    modifier = Modifier.padding(start = 4.dp)
-                )
-            }
-        } else {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 4.dp, top = 6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Editing message",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.weight(1f)
-                )
-                IconButton(onClick = {
-                    editingId = null
-                    composerText = ""
-                }) {
-                    Icon(imageVector = Icons.Default.Close, contentDescription = "Cancel edit")
-                }
-            }
-        }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.Bottom
-        ) {
-            OutlinedTextField(
-                value = composerText,
-                onValueChange = { composerText = it },
-                placeholder = { Text("Reply in thread") },
-                maxLines = 4,
-                modifier = Modifier.weight(1f)
+            ScrollToBottomButton(
+                visible = !atBottom,
+                unread = unread,
+                onClick = { scope.launch { list.animateScrollToItem(rows.lastIndex, Int.MAX_VALUE / 2) } },
+                modifier = Modifier.align(Alignment.BottomEnd).padding(14.dp)
             )
-            IconButton(
-                onClick = {
-                    val text = composerText.trim()
-                    if (text.isEmpty()) return@IconButton
-                    val editing = editingId
-                    if (editing != null) {
-                        viewModel.editMessage(editing, text)
-                        editingId = null
-                    } else {
-                        viewModel.sendMessage(text, parentKey, alsoSendToRoom)
-                    }
-                    composerText = ""
-                },
-                enabled = composerText.isNotBlank()
-            ) {
-                Icon(imageVector = Icons.Default.Send, contentDescription = "Send reply")
+            val typing = actions.config?.customTypingIndicator?.takeIf { it.enabled }
+            if (typing?.position == TypingIndicatorPosition.OVERLAY || typing?.position == TypingIndicatorPosition.FLOATING) {
+                CustomTypingIndicator(typing, composing, Modifier.align(Alignment.BottomStart))
+            }
+            ConversationMenu(menu, here)
+        }
+        ChatDock {
+            if (composerBlocked != null) {
+                composerBlocked()
+            } else if (room.e2ee == true && !E2eeRuntime.isEnabled() && editing == null) {
+                EncryptedSendNotice()
+            } else {
+                AlsoSendRow(room.title.ifBlank { room.name }, alsoSend) { alsoSend = it }
+                val mediaAllowed = actions.config?.disableMedia != true
+                ChatInput(
+                    onSendMessage = { text, _ ->
+                        val edited = editing
+                        if (edited != null) {
+                            viewModel.editMessage(edited.id, text)
+                            editing = null
+                        } else {
+                            viewModel.sendMessage(text, target.key, alsoSend)
+                        }
+                        viewModel.sendStopTyping()
+                    },
+                    onSendMediaBatch = if (!mediaAllowed) null else { files, caption, _ ->
+                        viewModel.sendMediaBatch(files, caption, target.key, showInChannel = alsoSend)
+                        viewModel.sendStopTyping()
+                    },
+                    onSendVoice = if (!mediaAllowed) null else { clip ->
+                        viewModel.sendVoice(clip, target.key, showInChannel = alsoSend)
+                    },
+                    onStartTyping = viewModel::sendStartTyping,
+                    onStopTyping = viewModel::sendStopTyping,
+                    editText = editing?.body,
+                    onEditCancel = { editing = null }
+                )
             }
         }
     }
-
-    deleteId?.let { id ->
-        AlertDialog(
-            onDismissRequest = { deleteId = null },
-            title = { Text("Delete message?") },
-            text = { Text("This message will be deleted for everyone.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    viewModel.deleteMessage(id)
-                    deleteId = null
-                }) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { deleteId = null }) { Text("Cancel") }
-            }
-        )
+    deleting?.let { message ->
+        DeleteMessageDialog(onConfirm = { viewModel.deleteMessage(message.id) }, onDismiss = { deleting = null })
     }
 }
 
-/** One message in the thread panel: the shared bubble, with the reaction and long-press wiring. */
 @Composable
-private fun ThreadBubble(
-    message: Message,
-    isMine: Boolean,
-    currentUserLocalPart: String?,
-    reactionsEnabled: Boolean,
-    interactionsEnabled: Boolean,
-    viewModel: ChatRoomViewModel,
-    onLongPress: (tap: Offset, bounds: Pair<Offset, Offset>) -> Unit
-) {
-    val longPress: ((Float, Float, Float, Float, Float, Float) -> Unit)? = if (!interactionsEnabled) {
-        null
-    } else {
-        val handler: (Float, Float, Float, Float, Float, Float) -> Unit = { tapX, tapY, left, top, right, bottom ->
-            onLongPress(Offset(tapX, tapY), Offset(left, top) to Offset(right, bottom))
+private fun AlsoSendRow(roomName: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val palette = chatPalette()
+    val t = rememberChatTranslator()
+    val shape = RoundedCornerShape(5.dp)
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .toggleable(checked, role = Role.Checkbox, onValueChange = onChange)
+            .padding(start = 20.dp, end = 20.dp, top = 10.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            Modifier
+                .size(18.dp)
+                .background(if (checked) palette.primary else Color.Transparent, shape)
+                .border(1.5.dp, if (checked) palette.primary else palette.textMuted, shape),
+            Alignment.Center
+        ) {
+            if (checked) Text("✓", color = palette.textOnPrimary, fontSize = 12.sp, lineHeight = 14.sp, fontWeight = FontWeight.Bold)
         }
-        handler
+        Text(
+            buildAnnotatedString {
+                append(t("thread.alsoSendTo"))
+                append(" ")
+                withStyle(SpanStyle(color = palette.primary, fontWeight = FontWeight.SemiBold)) { append(roomName) }
+            },
+            color = palette.textSecondary, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
     }
-    val toggle: ((String) -> Unit)? = if (!reactionsEnabled || !interactionsEnabled) {
-        null
-    } else {
-        val handler: (String) -> Unit = { shortcode -> viewModel.toggleReaction(message, shortcode) }
-        handler
-    }
-    MessageBubble(
-        message = message,
-        isUser = isMine,
-        parentMessage = null,
-        showAvatar = true,
-        showUsername = true,
-        showTimestamp = true,
-        onLongPress = longPress,
-        showReactions = reactionsEnabled,
-        onReactionToggle = toggle,
-        currentUserLocalPart = currentUserLocalPart,
-        onOpenThread = null,
-        threadReplyCount = 0
-    )
 }
 
 /**
@@ -441,10 +354,9 @@ internal fun threadTargetFor(message: Message, all: List<Message>, parentKey: St
     val stub = Message(
         id = parentKey,
         user = com.ethora.chat.core.models.User(id = parentKey, name = ref?.userName),
-        date = java.util.Date(),
+        date = message.date,
         body = ref?.text ?: "",
         roomJid = message.roomJid
     )
     return ThreadTarget(key = parentKey, fallback = stub)
 }
-

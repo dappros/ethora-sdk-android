@@ -75,6 +75,7 @@ class ScheduledCallRulesTest {
         assertTrue(ScheduledCallRules.canManage("u1", "u1", null, null))
         assertTrue(ScheduledCallRules.canManage("u1", null, null, "owner"))
         assertFalse(ScheduledCallRules.canManage("u1", null, null, "participant"))
+        assertTrue(ScheduledCallRules.canManage("u1", null, null, "moderator"))
         assertEquals("not-found", ScheduledCallsAPIHelper.errorFor(404, null).reason)
         assertEquals("forbidden", ScheduledCallsAPIHelper.errorFor(403, """{"error":"FORBIDDEN","code":"FORBIDDEN"}""").reason)
         assertEquals("START_IN_PAST", ScheduledCallsAPIHelper.errorFor(400, """{"error":"x","code":"START_IN_PAST"}""").code)
